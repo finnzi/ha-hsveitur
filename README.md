@@ -53,7 +53,9 @@ statistic in the Energy dashboard's grid consumption settings.
 Notes: fixed monthly fees are not included, only per-kWh charges. Rates are fixed
 values, so spot-price tariffs are not supported. When you change a rate it applies from
 the newest data onwards; hours already priced keep their old rate. Cost starts when you
-first set a rate and is not back-filled for earlier history.
+first set a rate and is not back-filled for earlier history. If you turn cost tracking
+off and later on again, the hours in between are priced at the rate you set when turning
+it back on, each in its own hour.
 
 ## Requirements
 
@@ -148,6 +150,7 @@ docker compose run --rm tests        # Python 3.14 + pytest-homeassistant-custom
 ## Roadmap
 
 - [ ] Verify the Home Assistant side end to end in the dev instance
-- [ ] Config flow / coordinator tests with `pytest-homeassistant-custom-component`
+- [ ] Config flow tests with `pytest-homeassistant-custom-component` (coordinator tests
+      exist in `tests/ha/`)
 - [ ] Backfill: retry with a smaller chunk on timeout
 - [ ] CI: ruff, pytest, hassfest, HACS validation

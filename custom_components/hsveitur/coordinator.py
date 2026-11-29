@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from datetime import UTC, datetime
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
@@ -15,6 +17,7 @@ from homeassistant.components.recorder.models import (
 )
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
+    get_last_statistics,
     statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -39,13 +42,16 @@ from .const import (
 )
 from .statistics import (
     STATE_VERSION,
+    HourlyStat,
     RateSegment,
     build_cost_stats,
     build_hourly_stats,
     effective_rate,
     fetch_start,
+    has_gap,
     initial_baseline,
     migrate_state,
+    stats_from_rows,
     with_rate,
 )
 
@@ -91,8 +97,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             CONF_BACKFILL_MONTHS, DEFAULT_BACKFILL_MONTHS
         )
         start = fetch_start(self._state, now, months)
-        realign = bool(self._state.get("realign"))
-        if realign and (oldest := await self._oldest_stat_hour()) is not None:
+        if self._state.get("realign") and (oldest := await self._oldest_stat_hour()):
             start = min(start, oldest)
 
         latest: dict[str, Reading] = dict(self.data or {})
@@ -108,7 +113,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                 raise ConfigEntryAuthFailed from err
             except HsVeiturError as err:
                 raise UpdateFailed(str(err)) from err
-            self._import(readings)
+            await self._import(readings)
             for meter_id, meter_readings in _by_meter(readings).items():
                 newest = max(meter_readings, key=lambda r: r.time)
                 if meter_id not in latest or newest.time >= latest[meter_id].time:
@@ -128,15 +133,11 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
     async def _oldest_stat_hour(self) -> datetime | None:
         """Oldest imported energy hour, as naive API time (for re-aligning history)."""
         assert self._state is not None
-        ids = {
-            f"{STATISTICS_SOURCE}:energy_{meter_id}"
-            for meter_id in self._state["baselines"]
-        }
+        ids = {_energy_id(meter_id) for meter_id in self._state["baselines"]}
         if not ids:
             return None
-        rows = await get_instance(self.hass).async_add_executor_job(
+        rows = await self._recorder_job(
             statistics_during_period,
-            self.hass,
             datetime(2000, 1, 1, tzinfo=UTC),
             None,
             ids,
@@ -149,7 +150,35 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             return None
         return datetime.fromtimestamp(min(starts), UTC).replace(tzinfo=None)
 
-    def _import(self, readings: list[Reading]) -> None:
+    async def _recorder_job[T](self, func: Callable[..., T], *args: Any) -> T:
+        """Run a recorder query in the recorder's executor."""
+        return await get_instance(self.hass).async_add_executor_job(
+            func, self.hass, *args
+        )
+
+    async def _last_row(self, statistic_id: str) -> dict | None:
+        rows = await self._recorder_job(
+            get_last_statistics, 1, statistic_id, True, {"state", "sum"}
+        )
+        found = rows.get(statistic_id)
+        return found[0] if found else None
+
+    async def _energy_rows(
+        self, meter_id: str, start: datetime, end: datetime
+    ) -> list[dict]:
+        statistic_id = _energy_id(meter_id)
+        rows = await self._recorder_job(
+            statistics_during_period,
+            start,
+            end,
+            {statistic_id},
+            "hour",
+            None,
+            {"state", "sum"},
+        )
+        return rows.get(statistic_id, [])
+
+    async def _import(self, readings: list[Reading]) -> None:
         assert self._state is not None
         for meter_id, meter_readings in _by_meter(readings).items():
             automatic = sorted(
@@ -170,13 +199,13 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                     mean_type=StatisticMeanType.NONE,
                     name=f"HS Veitur {name}",
                     source=STATISTICS_SOURCE,
-                    statistic_id=f"{STATISTICS_SOURCE}:energy_{meter_id}",
+                    statistic_id=_energy_id(meter_id),
                     unit_class="energy",
                     unit_of_measurement="kWh",
                 ),
                 [StatisticData(start=s.start, state=s.state, sum=s.sum) for s in stats],
             )
-            self._import_cost(meter_id, name, automatic, stats)
+            await self._import_cost(meter_id, name, automatic, stats)
 
     def _rate(self) -> float | None:
         opts = self.config_entry.options
@@ -186,8 +215,22 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             opts.get(CONF_INCLUDE_VAT, True),
         )
 
-    def _import_cost(
-        self, meter_id: str, name: str, automatic: list[Reading], stats: list
+    async def _gap_stats(self, meter_id: str, before: datetime) -> list[HourlyStat]:
+        """Energy hours after the last cost row and before `before`, from the recorder."""
+        last = await self._last_row(_cost_id(meter_id))
+        if last is None:
+            return []
+        after = datetime.fromtimestamp(last["start"], UTC) + timedelta(hours=1)
+        if after >= before:
+            return []
+        return stats_from_rows(await self._energy_rows(meter_id, after, before))
+
+    async def _import_cost(
+        self,
+        meter_id: str,
+        name: str,
+        automatic: list[Reading],
+        stats: list[HourlyStat],
     ) -> None:
         """Import a cumulative ISK statistic priced from the user's own rates."""
         assert self._state is not None
@@ -200,6 +243,11 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         segments = [RateSegment(*seg) for seg in cost["segments"]]
         # A new rate applies from the newest index already priced onwards.
         at_index = cost["last_index"]
+        to_price = stats
+        if has_gap(at_index, stats[0].state):
+            # Cost was off while energy kept importing: price the hours in between
+            # too (at the current rate), so they don't all land in one hour.
+            to_price = await self._gap_stats(meter_id, stats[0].start) + stats
         if at_index is None:
             at_index = initial_baseline(automatic[0])
         segments = with_rate(segments, rate, at_index)
@@ -212,15 +260,23 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                 mean_type=StatisticMeanType.NONE,
                 name=f"HS Veitur {name} cost",
                 source=STATISTICS_SOURCE,
-                statistic_id=f"{STATISTICS_SOURCE}:cost_{meter_id}",
+                statistic_id=_cost_id(meter_id),
                 unit_class=None,
                 unit_of_measurement=CURRENCY,
             ),
             [
                 StatisticData(start=c.start, state=c.sum, sum=c.sum)
-                for c in build_cost_stats(stats, segments)
+                for c in build_cost_stats(to_price, segments)
             ],
         )
+
+
+def _energy_id(meter_id: str) -> str:
+    return f"{STATISTICS_SOURCE}:energy_{meter_id}"
+
+
+def _cost_id(meter_id: str) -> str:
+    return f"{STATISTICS_SOURCE}:cost_{meter_id}"
 
 
 def _by_meter(readings: list[Reading]) -> dict[str, list[Reading]]:

@@ -146,3 +146,26 @@ def build_cost_stats(
     stats: list[HourlyStat], segments: list[RateSegment]
 ) -> list[CostStat]:
     return [CostStat(start=s.start, sum=cost_at(s.state, segments)) for s in stats]
+
+
+def has_gap(last_index: float | None, first_index: float) -> bool:
+    """True when fetched data starts above the newest index already priced.
+
+    That happens when cost tracking was off for a while (energy kept importing,
+    cost did not) or when cost resumes after a re-add. The hours in between have
+    no cost rows yet and must be priced too, or they land in one hour.
+    """
+    return last_index is not None and first_index > last_index + 1e-6
+
+
+def stats_from_rows(rows: list[dict[str, Any]]) -> list[HourlyStat]:
+    """Recorder statistics rows ({"start": epoch s, "state", "sum"}) -> HourlyStat."""
+    return [
+        HourlyStat(
+            start=datetime.fromtimestamp(row["start"], UTC),
+            state=row["state"],
+            sum=row["sum"],
+        )
+        for row in rows
+        if row.get("state") is not None and row.get("sum") is not None
+    ]

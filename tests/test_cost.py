@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from itertools import pairwise
 
 from hsveitur.statistics import (
     HourlyStat,
@@ -6,6 +7,8 @@ from hsveitur.statistics import (
     build_cost_stats,
     cost_at,
     effective_rate,
+    has_gap,
+    stats_from_rows,
     with_rate,
 )
 
@@ -54,3 +57,36 @@ def test_cost_stats_idempotent_on_overlap():
     again = build_cost_stats(hours[1:], segs)
     assert [c.sum for c in once] == [10.0, 20.0, 30.0]
     assert again == once[1:]
+
+
+def _hour(h: int, index: float) -> HourlyStat:
+    return HourlyStat(datetime(2026, 11, 20, h, tzinfo=UTC), index, index - 100.0)
+
+
+def test_gap_detection():
+    assert not has_gap(None, 105.0)  # nothing priced yet
+    assert not has_gap(105.0, 104.0)  # normal overlapping re-fetch
+    assert not has_gap(105.0, 105.0)
+    assert has_gap(105.0, 106.0)  # cost was off while energy moved on
+
+
+def test_cost_off_then_on_prices_each_gap_hour():
+    # Priced at 10 ISK/kWh up to index 105 (hour 1), then cost tracking was off.
+    # It is back on at 20 ISK/kWh; hours 2-3 come from the recorder, 4-5 are fetched.
+    segs = with_rate([RateSegment(100.0, 10.0)], 20.0, 105.0)
+    gap = [_hour(2, 106.0), _hour(3, 108.0)]
+    fetched = [_hour(4, 109.0), _hour(5, 110.0)]
+    sums = [c.sum for c in build_cost_stats(gap + fetched, segs)]
+    assert sums == [70.0, 110.0, 130.0, 150.0]
+    # Each hour costs its own kWh x 20, no lump in the first fetched hour.
+    per_hour = [b - a for a, b in pairwise([50.0, *sums])]
+    assert per_hour == [20.0, 40.0, 20.0, 20.0]
+
+
+def test_stats_from_recorder_rows():
+    start = datetime(2026, 11, 20, 2, tzinfo=UTC)
+    rows = [
+        {"start": start.timestamp(), "state": 106.0, "sum": 6.0},
+        {"start": start.timestamp() + 3600, "state": None, "sum": None},
+    ]
+    assert stats_from_rows(rows) == [HourlyStat(start, 106.0, 6.0)]
