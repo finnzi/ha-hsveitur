@@ -136,8 +136,10 @@ Reality differs:
 - Row dates are 2 hours after the hour they measure: an EV charger that ran from 17:00
   UTC (per its own power readings in Home Assistant) shows up on the rows dated 19:00
   onwards. This held in both November and July, so it is not daylight saving.
-  Versions up to 0.2.0 filed every hour 2 h late. After upgrading, the next poll
-  re-imports the whole history once at the right hours (one slow call per year of history).
+  Releases up to and including 0.2.0 filed every hour 2 h late. After upgrading (or
+  when re-adding the integration), the next poll re-imports the whole history once at
+  the right hours (one slow call per year of history). Cost already priced before a
+  re-add keeps its old hours.
 - A reversed date range with valid keys returns HTTP 200 with no rows, not an error.
 
 ## Development
