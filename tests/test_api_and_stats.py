@@ -7,10 +7,11 @@ import pytest
 from fake_http import FakeSession
 from hsveitur.api import ApiError, AuthError, HsVeiturClient, parse_response
 from hsveitur.statistics import (
+    HourlyStat,
     build_hourly_stats,
     initial_baseline,
     migrate_state,
-    pad_realigned,
+    stale_dips,
     stat_hour,
 )
 
@@ -129,16 +130,24 @@ def test_reversed_range_answer_is_just_empty():
     assert _get(200, body) == []
 
 
-def test_pad_realigned_flattens_only_stale_rows():
-    _, _, readings = parse_response(PAGE)
-    stats = build_hourly_stats(readings, initial_baseline(readings[0]))
-    last = stats[-1].start
-    stale = [last + timedelta(hours=2), last + timedelta(hours=1), last]
-    padded = pad_realigned(stats, stale)
-    assert padded[: len(stats)] == stats
-    assert [s.start - last for s in padded[len(stats) :]] == [
-        timedelta(hours=1),
-        timedelta(hours=2),
+def _rows(*sums: float) -> list[HourlyStat]:
+    start = datetime(2026, 11, 20, tzinfo=UTC)
+    return [
+        HourlyStat(start + timedelta(hours=h), 1000.0 + total, total)
+        for h, total in enumerate(sums)
     ]
-    assert {s.sum for s in padded[len(stats) - 1 :]} == {stats[-1].sum}
-    assert pad_realigned(stats, []) == stats  # nothing old: nothing invented
+
+
+def test_stale_dips_get_the_previous_row():
+    rows = _rows(1.0, 4.0, 3.0, 4.0, 6.0, 5.0, 6.0)
+    assert stale_dips(rows) == [
+        HourlyStat(rows[2].start, 1004.0, 4.0),
+        HourlyStat(rows[5].start, 1006.0, 6.0),
+    ]
+
+
+def test_stale_dips_leaves_real_data_alone():
+    assert stale_dips(_rows(1.0, 2.0, 2.0, 3.0)) == []
+    assert stale_dips(_rows(5.0, 6.0, 0.0, 1.0, 2.0)) == []  # reset: stays low
+    assert stale_dips(_rows(5.0, 6.0, 4.0)) == []  # can't tell yet
+    assert stale_dips([]) == []
