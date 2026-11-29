@@ -3,10 +3,66 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from .api import Reading
-from .const import VAT_RATE
+from .const import FULL_BACKFILL_RETRY, OVERLAP, VAT_RATE
+
+# A row dated T holds the meter index at the end of the hour starting T - 2 h.
+# Found by comparing the hourly kWh against an EV charger's own power readings in
+# Home Assistant: on 2026-11-26 and 2026-07-07 the charger ran from 17:00 UTC, but
+# the extra kWh showed up on the rows dated 19:00 onwards. The lag was the same in
+# winter and summer, so it is a fixed offset, not a daylight-saving effect.
+READING_HOUR_OFFSET = timedelta(hours=2)
+
+# Store layout version. 2: statistics shifted by READING_HOUR_OFFSET.
+STATE_VERSION = 2
+
+
+def stat_hour(time: datetime) -> datetime:
+    """Start (tz-aware UTC) of the statistics hour that a reading dated `time` closes."""
+    hour = time.replace(minute=0, second=0, microsecond=0, tzinfo=UTC)
+    return hour - READING_HOUR_OFFSET
+
+
+def fetch_start(
+    state: dict[str, Any], now: datetime, months: int
+) -> tuple[datetime, bool]:
+    """Where the next poll starts fetching (naive API time), and whether that is
+    the full history window.
+
+    Never returns `now` or later, so a poll always asks for at least OVERLAP, even
+    when the user chose 0 months of history.
+    """
+    if state.get("cursor"):
+        return datetime.fromisoformat(state["cursor"]) - OVERLAP, False
+    # No readings yet. An empty answer may be temporary, so re-ask for the whole
+    # history, but at most once per FULL_BACKFILL_RETRY: in between, resume after
+    # the last chunk that came back (or that an interrupted backfill reached).
+    tried = state.get("full_backfill_at")
+    if (
+        state.get("backfilled_to")
+        and tried
+        and now - datetime.fromisoformat(tried) < FULL_BACKFILL_RETRY
+    ):
+        return datetime.fromisoformat(state["backfilled_to"]) - OVERLAP, False
+    return now - max(timedelta(days=30 * months), OVERLAP), True
+
+
+def migrate_state(data: dict[str, Any], old_version: int) -> dict[str, Any]:
+    """Upgrade a saved coordinator state to STATE_VERSION.
+
+    v1 -> v2: every hour was filed 2 h late. Forget how far we fetched (but keep the
+    baselines and cost segments) so the next poll re-imports the whole history at
+    the right hours. `realign` asks it to start at the oldest imported hour.
+    """
+    data = dict(data)
+    if old_version < 2:
+        data["cursor"] = None
+        data.pop("backfilled_to", None)
+        data["realign"] = True
+    return data
 
 
 @dataclass(frozen=True)
@@ -33,8 +89,7 @@ def build_hourly_stats(
     for reading in sorted(readings, key=lambda r: r.time):
         if automatic_only and not reading.is_automatic:
             continue
-        hour = reading.time.replace(minute=0, second=0, microsecond=0, tzinfo=UTC)
-        by_hour[hour] = reading
+        by_hour[stat_hour(reading.time)] = reading
     return [
         HourlyStat(
             start=hour,
@@ -42,6 +97,24 @@ def build_hourly_stats(
             sum=round(r.index_value - baseline, 4),
         )
         for hour, r in sorted(by_hour.items())
+    ]
+
+
+def pad_realigned(stats: list[HourlyStat], stale: list[datetime]) -> list[HourlyStat]:
+    """Cover the old rows a re-aligning re-import leaves behind.
+
+    After shifting, the old import's rows for the hours just after the newest new
+    hour (`stale`, read from the recorder) still hold later, higher sums until new
+    rows arrive, which shows as a negative hour. Rewrite them with the newest sum
+    (no consumption); real data overwrites them later.
+    """
+    if not stats:
+        return stats
+    last = stats[-1]
+    return stats + [
+        HourlyStat(start, last.state, last.sum)
+        for start in sorted(stale)
+        if start > last.start
     ]
 
 
@@ -97,6 +170,101 @@ def cost_at(index: float, segments: list[RateSegment]) -> float:
 
 
 def build_cost_stats(
-    stats: list[HourlyStat], segments: list[RateSegment]
+    stats: list[HourlyStat],
+    segments: list[RateSegment],
+    offset: float = 0.0,
+    after: datetime | None = None,
 ) -> list[CostStat]:
-    return [CostStat(start=s.start, sum=cost_at(s.state, segments)) for s in stats]
+    """Cost stats for `stats`. `offset` is added to every sum, and hours at or
+    before `after` are dropped, so an earlier, already priced history is never
+    overwritten (see `resumed_cost`)."""
+    return [
+        CostStat(start=s.start, sum=round(offset + cost_at(s.state, segments), 4))
+        for s in stats
+        if after is None or s.start > after
+    ]
+
+
+def shift_cost(rows: list[CostStat]) -> list[CostStat]:
+    """Move a cost statistic that 0.2.0 or earlier filed 2 h late to the right hours.
+
+    Energy is realigned by fetching it again, but cost can't be: after a re-add the
+    rates it was priced at are gone. Each hour's cost is tied to the same reading as
+    its energy, though, so moving every row READING_HOUR_OFFSET earlier lines it up
+    with the realigned energy. The old rows for the newest hours are left over;
+    they get the newest sum (no cost) until new hours are priced over them.
+    """
+    if not rows:
+        return []
+    rows = sorted(rows, key=lambda c: c.start)
+    last = rows[-1].start - READING_HOUR_OFFSET
+    return [CostStat(c.start - READING_HOUR_OFFSET, c.sum) for c in rows] + [
+        CostStat(c.start, rows[-1].sum) for c in rows if c.start > last
+    ]
+
+
+def has_gap(
+    last_index: float | None,
+    first_index: float,
+    last_hour: datetime | None = None,
+    first_hour: datetime | None = None,
+) -> bool:
+    """True when fetched data starts above the newest index already priced.
+
+    That happens when cost tracking was off for a while (energy kept importing,
+    cost did not) or when cost resumes after a re-add. The hours in between have
+    no cost rows yet and must be priced too, or they land in one hour. When the
+    fetched hours directly follow the last priced hour (the next backfill chunk),
+    there is nothing in between.
+    """
+    if last_index is None or first_index <= last_index + 1e-6:
+        return False
+    if last_hour is not None and first_hour is not None:
+        return first_hour > last_hour + timedelta(hours=1)
+    return True
+
+
+def stats_from_rows(rows: list[dict[str, Any]]) -> list[HourlyStat]:
+    """Recorder statistics rows ({"start": epoch s, "state", "sum"}) -> HourlyStat."""
+    return [
+        HourlyStat(
+            start=datetime.fromtimestamp(row["start"], UTC),
+            state=row["state"],
+            sum=row["sum"],
+        )
+        for row in rows
+        if row.get("state") is not None and row.get("sum") is not None
+    ]
+
+
+def cost_from_rows(rows: list[dict[str, Any]]) -> list[CostStat]:
+    """Recorder statistics rows ({"start": epoch s, "sum"}) -> CostStat."""
+    return [
+        CostStat(start=datetime.fromtimestamp(row["start"], UTC), sum=row["sum"])
+        for row in rows
+        if row.get("sum") is not None
+    ]
+
+
+def baseline_from_stat(state: float, total: float) -> float:
+    """Recover the energy baseline from an imported row (sum = index - baseline)."""
+    return round(state - total, 4)
+
+
+def resumed_cost(
+    last_start: datetime, last_sum: float, index: float, rate: float | None
+) -> dict[str, Any]:
+    """Cost state that continues an existing cost statistic whose rates are lost.
+
+    The old segments can't be recovered, so keep the hours up to `last_start` as they
+    are (`floor`) and price everything above `index` (the meter index at that hour)
+    at `rate`, on top of `last_sum`. With cost tracking off (`rate` None), the first
+    rate set later applies from `index`.
+    """
+    return {
+        "segments": [[index, rate]] if rate is not None else [],
+        "last_index": index,
+        "offset": last_sum,
+        "floor": last_start.isoformat(),
+        "last_hour": last_start.isoformat(),
+    }

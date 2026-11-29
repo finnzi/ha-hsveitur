@@ -13,6 +13,13 @@ Developer tools > Statistics (`hsveitur:energy_<meter>`) and the Energy dashboar
 
 Reset everything: `docker compose down && rm -rf dev/config/{.storage,*.db*,*.log*,.HA_VERSION}`.
 
+## Checking hour alignment
+
+`READING_HOUR_OFFSET` in `statistics.py` (2 h) was measured, not documented. To re-check
+it, take a large load whose own power sensor is recorded in Home Assistant (an EV
+charger works well). Compare that sensor's hourly mean (kW) with the hourly change of
+`hsveitur:energy_<meter>`. The extra kWh should land in the same hours as the load.
+
 ## Tests
 
     docker compose run --rm tests   # Python 3.14 + pytest-homeassistant-custom-component
