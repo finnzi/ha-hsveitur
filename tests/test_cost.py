@@ -2,14 +2,17 @@ from datetime import UTC, datetime
 from itertools import pairwise
 
 from hsveitur.statistics import (
+    CostStat,
     HourlyStat,
     RateSegment,
     baseline_from_stat,
     build_cost_stats,
     cost_at,
+    cost_from_rows,
     effective_rate,
     has_gap,
     resumed_cost,
+    shift_cost,
     stats_from_rows,
     with_rate,
 )
@@ -113,3 +116,28 @@ def test_resumed_cost_continues_on_top_and_keeps_history():
     # Hours 1-2 were priced before (unknown rates) and are not rewritten.
     assert [c.start.hour for c in stats] == [3, 4, 5]
     assert [c.sum for c in stats] == [500.0, 520.0, 540.0]
+
+
+def test_shift_cost_moves_rows_two_hours_earlier_and_flattens_the_rest():
+    def at(h: int) -> datetime:
+        return datetime(2026, 11, 20, 10 + h, tzinfo=UTC)
+
+    old = [CostStat(at(h), 10.0 * (1 + h)) for h in range(4)]
+    shifted = sorted(shift_cost(old), key=lambda c: c.start)
+    # Row h moves to h - 2; the old rows at hours 2 and 3 are left over and get
+    # the newest sum, so they show no cost until new hours are priced over them.
+    assert shifted == [CostStat(at(h - 2), 10.0 * (1 + h)) for h in range(4)] + [
+        CostStat(at(2), 40.0),
+        CostStat(at(3), 40.0),
+    ]
+    assert shift_cost([]) == []
+
+
+def test_cost_from_recorder_rows_and_resume_with_cost_off():
+    start = datetime(2026, 11, 20, 10, tzinfo=UTC)
+    rows = [{"start": start.timestamp(), "sum": 5.0}, {"start": 0, "sum": None}]
+    assert cost_from_rows(rows) == [CostStat(start, 5.0)]
+    # With cost off there is no rate yet; the first rate set later applies from `index`.
+    resumed = resumed_cost(start, 5.0, 1000.0, None)
+    assert resumed["segments"] == []
+    assert resumed["last_index"] == 1000.0

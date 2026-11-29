@@ -49,6 +49,7 @@ from .statistics import (
     baseline_from_stat,
     build_cost_stats,
     build_hourly_stats,
+    cost_from_rows,
     effective_rate,
     fetch_start,
     has_gap,
@@ -56,6 +57,7 @@ from .statistics import (
     migrate_state,
     pad_realigned,
     resumed_cost,
+    shift_cost,
     stat_hour,
     stats_from_rows,
     with_rate,
@@ -66,6 +68,7 @@ _LOGGER = logging.getLogger(__name__)
 type HsVeiturConfigEntry = ConfigEntry[HsVeiturCoordinator]
 
 ALIGNED_KEY = f"{DOMAIN}.aligned"
+_EPOCH = datetime(2000, 1, 1, tzinfo=UTC)  # before any HS Veitur data
 _DATA_ALIGNED = f"{DOMAIN}_aligned"
 
 
@@ -207,12 +210,58 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             and m["statistic_id"] not in aligned
         }
 
+    async def _realign_cost(self, meter_id: str) -> dict | None:
+        """Move cost rows that 0.2.0 or earlier filed 2 h late; return the cost state.
+
+        For a meter this entry has no cost state for (re-added): with a v1 Store, the
+        kept rate segments re-price every re-imported hour instead. Call it before
+        any energy write for the meter in this poll, so the energy row read here
+        still matches the last cost row.
+        """
+        cost_id = _cost_id(meter_id)
+        if cost_id in await aligned_statistics(self.hass).ids():
+            return None
+        listed = await self._recorder_job(list_statistic_ids, {cost_id})
+        if not listed:
+            return None
+        rows = await self._recorder_job(
+            statistics_during_period, _EPOCH, None, {cost_id}, "hour", None, {"sum"}
+        )
+        old = cost_from_rows(rows.get(cost_id, []))
+        if not old:
+            return None
+        last = old[-1]
+        energy = stats_from_rows(
+            await self._energy_rows(meter_id, _EPOCH, last.start + timedelta(hours=1))
+        )
+        if not energy:
+            return None  # can't place the resume point; leave the rows as they are
+        assert self._state is not None
+        cost = resumed_cost(
+            last.start - READING_HOUR_OFFSET, last.sum, energy[-1].state, self._rate()
+        )
+        # Save first: if HA stops before the write lands, the rows stay 2 h late,
+        # which is better than moving them twice.
+        self._state.setdefault("cost", {})[meter_id] = cost
+        await self._store.async_save(self._state)
+        async_add_external_statistics(
+            self.hass,
+            _cost_metadata(
+                meter_id, listed[0].get("name") or f"HS Veitur {meter_id} cost"
+            ),
+            [
+                StatisticData(start=c.start, state=c.sum, sum=c.sum)
+                for c in shift_cost(old)
+            ],
+        )
+        return cost
+
     async def _oldest_stat_hour(self, ids: set[str]) -> datetime | None:
         """Oldest hour of `ids`, as naive API time (for re-aligning history)."""
         # Find the oldest month cheaply, then the exact hour within it.
         months = await self._recorder_job(
             statistics_during_period,
-            datetime(2000, 1, 1, tzinfo=UTC),
+            _EPOCH,
             None,
             ids,
             "month",
@@ -272,6 +321,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             if not automatic:
                 continue
             baseline = self._state["baselines"].get(meter_id)
+            fresh = baseline is None
             if baseline is None:
                 # A re-added entry has a fresh Store: continue the existing statistic.
                 last = await self._last_row(_energy_id(meter_id))
@@ -294,6 +344,17 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                     stats, [datetime.fromtimestamp(r["start"], UTC) for r in stale]
                 )
             name = automatic[0].delivery_point_name or meter_id
+            # Both read the recorder before this import's energy write: the recorder
+            # runs writes and reads in separate threads, in no fixed order.
+            costs = self._state.setdefault("cost", {})
+            if meter_id not in costs and _energy_id(meter_id) in self._realign:
+                await self._realign_cost(meter_id)
+            if (
+                fresh
+                and meter_id not in costs
+                and (resumed := await self._resume_cost(meter_id, automatic, stats))
+            ):
+                costs[meter_id] = resumed
             async_add_external_statistics(
                 self.hass,
                 StatisticMetaData(
@@ -334,7 +395,6 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
     async def _resume_cost(
         self,
         meter_id: str,
-        rate: float,
         automatic: list[Reading],
         stats: list[HourlyStat],
     ) -> dict | None:
@@ -355,7 +415,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         else:  # no energy row for that hour: price from the first new reading on
             later = [r for r in automatic if stat_hour(r.time) > start]
             index = initial_baseline(later[0]) if later else stats[-1].state
-        return resumed_cost(start, last["sum"], index, rate)
+        return resumed_cost(start, last["sum"], index, self._rate())
 
     async def _import_cost(
         self,
@@ -369,15 +429,9 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         rate = self._rate()
         if rate is None:
             return
-        costs = self._state.setdefault("cost", {})
-        if meter_id not in costs:
-            costs[meter_id] = await self._resume_cost(
-                meter_id, rate, automatic, stats
-            ) or {
-                "segments": [],
-                "last_index": None,
-            }
-        cost = costs[meter_id]
+        cost = self._state.setdefault("cost", {}).setdefault(
+            meter_id, {"segments": [], "last_index": None}
+        )
         segments = [RateSegment(*seg) for seg in cost["segments"]]
         # A new rate applies from the newest index already priced onwards.
         at_index = cost["last_index"]
@@ -400,15 +454,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         cost["last_hour"] = max(newest, last_hour or newest).isoformat()
         async_add_external_statistics(
             self.hass,
-            StatisticMetaData(
-                has_sum=True,
-                mean_type=StatisticMeanType.NONE,
-                name=f"HS Veitur {name} cost",
-                source=STATISTICS_SOURCE,
-                statistic_id=_cost_id(meter_id),
-                unit_class=None,
-                unit_of_measurement=CURRENCY,
-            ),
+            _cost_metadata(meter_id, f"HS Veitur {name} cost"),
             [
                 StatisticData(start=c.start, state=c.sum, sum=c.sum)
                 for c in build_cost_stats(
@@ -433,6 +479,18 @@ def _energy_id(meter_id: str) -> str:
 
 def _cost_id(meter_id: str) -> str:
     return f"{STATISTICS_SOURCE}:cost_{meter_id}"
+
+
+def _cost_metadata(meter_id: str, name: str) -> StatisticMetaData:
+    return StatisticMetaData(
+        has_sum=True,
+        mean_type=StatisticMeanType.NONE,
+        name=name,
+        source=STATISTICS_SOURCE,
+        statistic_id=_cost_id(meter_id),
+        unit_class=None,
+        unit_of_measurement=CURRENCY,
+    )
 
 
 def _by_meter(readings: list[Reading]) -> dict[str, list[Reading]]:

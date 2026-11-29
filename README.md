@@ -137,9 +137,11 @@ Reality differs:
   UTC (per its own power readings in Home Assistant) shows up on the rows dated 19:00
   onwards. This held in both November and July, so it is not daylight saving.
   Releases up to and including 0.2.0 filed every hour 2 h late. After upgrading (or
-  when re-adding the integration), the next poll re-imports the whole history once at
-  the right hours (one slow call per year of history). Cost already priced before a
-  re-add keeps its old hours.
+  when re-adding the integration on top of statistics from those releases), the next
+  poll re-imports the energy history once at the right hours (one slow call per year
+  of history), and the cost rows move 2 h earlier with it. Statistics written at the
+  right hours are recorded as such, so a later re-add continues them without a
+  re-import.
 - A reversed date range with valid keys returns HTTP 200 with no rows, not an error.
 
 ## Development

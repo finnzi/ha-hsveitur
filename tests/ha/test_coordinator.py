@@ -271,6 +271,140 @@ async def test_readd_over_v1_statistics_realigns_them(
     assert all(kwh >= 0 for kwh in per_hour(energy).values())
 
 
+async def add_v1_cost(hass: HomeAssistant) -> None:
+    """0.2.0's cost rows next to add_v1_energy: 10 ISK/kWh, also filed 2 h late."""
+    async_add_external_statistics(
+        hass,
+        StatisticMetaData(
+            has_sum=True,
+            mean_type=StatisticMeanType.NONE,
+            name="HS Veitur Example 1 cost",
+            source=DOMAIN,
+            statistic_id=COST,
+            unit_class=None,
+            unit_of_measurement="ISK",
+        ),
+        [
+            StatisticData(
+                start=(DAY + timedelta(hours=h)).replace(tzinfo=UTC),
+                state=10.0 * (1 + h),
+                sum=10.0 * (1 + h),
+            )
+            for h in range(6)
+        ],
+    )
+    await async_wait_recording_done(hass)
+
+
+async def test_readd_over_v1_statistics_realigns_cost(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    await add_v1_energy(hass)
+    await add_v1_cost(hass)
+    coordinator = HsVeiturCoordinator(hass, make_entry(hass, rate=20.0), FakeClient())
+    await poll(hass, coordinator, readings(range(9)))
+
+    cost = await hourly(hass, COST)
+    # The old cost rows moved 2 h earlier with the energy, sums unchanged...
+    for h in range(4):
+        assert cost[h - 2]["sum"] == 10.0 * (1 + h)
+    # ...and every hour after the last old one (row 5, now hour 3) is priced at the
+    # new rate on top: no hour lost or doubled at the seam.
+    assert per_hour(cost) == {h: 10.0 for h in range(-1, 4)} | {
+        h: 20.0 for h in range(4, 7)
+    }
+    assert per_hour(await hourly(hass, ENERGY)) == {h: 1.0 for h in range(-1, 7)}
+
+
+async def test_readd_over_v1_statistics_with_cost_off_then_on(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    await add_v1_energy(hass)
+    await add_v1_cost(hass)
+    entry = make_entry(hass, rate=None)
+    coordinator = HsVeiturCoordinator(hass, entry, FakeClient())
+    await poll(hass, coordinator, readings(range(9)))
+    cost = await hourly(hass, COST)
+    assert all(kwh >= 0 for kwh in per_hour(cost).values())
+
+    hass.config_entries.async_update_entry(entry, options=options(20.0))
+    await poll(hass, coordinator, readings(range(8, 10)))  # only the recent overlap
+
+    # Realigned while cost was off; once on, the hours since the last old one are
+    # priced from the recorder's (realigned) energy rows.
+    assert per_hour(await hourly(hass, COST)) == {h: 10.0 for h in range(-1, 4)} | {
+        h: 20.0 for h in range(4, 8)
+    }
+
+
+async def test_realign_leaves_other_meters_cost_alone(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    # 0.2.0 rows for this meter and for another account's meter, not re-added.
+    await add_v1_energy(hass)
+    await add_v1_cost(hass)
+    other = "9999999"
+    async_add_external_statistics(
+        hass,
+        StatisticMetaData(
+            has_sum=True,
+            mean_type=StatisticMeanType.NONE,
+            name="HS Veitur Example 2 cost",
+            source=DOMAIN,
+            statistic_id=f"{DOMAIN}:cost_{other}",
+            unit_class=None,
+            unit_of_measurement="ISK",
+        ),
+        [
+            StatisticData(
+                start=(DAY + timedelta(hours=h)).replace(tzinfo=UTC),
+                state=5.0 * h,
+                sum=5.0 * h,
+            )
+            for h in range(3)
+        ],
+    )
+    async_add_external_statistics(
+        hass,
+        StatisticMetaData(
+            has_sum=True,
+            mean_type=StatisticMeanType.NONE,
+            name="HS Veitur Example 2",
+            source=DOMAIN,
+            statistic_id=f"{DOMAIN}:energy_{other}",
+            unit_class="energy",
+            unit_of_measurement="kWh",
+        ),
+        [
+            StatisticData(
+                start=(DAY + timedelta(hours=h)).replace(tzinfo=UTC),
+                state=50.0 + h,
+                sum=float(h),
+            )
+            for h in range(3)
+        ],
+    )
+    await async_wait_recording_done(hass)
+    coordinator = HsVeiturCoordinator(hass, make_entry(hass, rate=20.0), FakeClient())
+    await poll(hass, coordinator, readings(range(9)))
+
+    # Only this entry's meter is realigned; the other one keeps its hours.
+    assert {
+        h: r["sum"] for h, r in (await hourly(hass, f"{DOMAIN}:cost_{other}")).items()
+    } == {
+        0: 0.0,
+        1: 5.0,
+        2: 10.0,
+    }
+    assert cost_hours_ok(await hourly(hass, COST))
+
+
+def cost_hours_ok(cost: dict[int, dict]) -> bool:
+    return per_hour(cost) == {h: 10.0 for h in range(-1, 4)} | {
+        h: 20.0 for h in range(4, 7)
+    }
+
+
 async def test_readd_prices_first_new_hour_without_energy_row(
     recorder_mock, hass: HomeAssistant
 ) -> None:

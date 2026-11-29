@@ -185,6 +185,24 @@ def build_cost_stats(
     ]
 
 
+def shift_cost(rows: list[CostStat]) -> list[CostStat]:
+    """Move a cost statistic that 0.2.0 or earlier filed 2 h late to the right hours.
+
+    Energy is realigned by fetching it again, but cost can't be: after a re-add the
+    rates it was priced at are gone. Each hour's cost is tied to the same reading as
+    its energy, though, so moving every row READING_HOUR_OFFSET earlier lines it up
+    with the realigned energy. The old rows for the newest hours are left over;
+    they get the newest sum (no cost) until new hours are priced over them.
+    """
+    if not rows:
+        return []
+    rows = sorted(rows, key=lambda c: c.start)
+    last = rows[-1].start - READING_HOUR_OFFSET
+    return [CostStat(c.start - READING_HOUR_OFFSET, c.sum) for c in rows] + [
+        CostStat(c.start, rows[-1].sum) for c in rows if c.start > last
+    ]
+
+
 def has_gap(
     last_index: float | None,
     first_index: float,
@@ -219,22 +237,32 @@ def stats_from_rows(rows: list[dict[str, Any]]) -> list[HourlyStat]:
     ]
 
 
+def cost_from_rows(rows: list[dict[str, Any]]) -> list[CostStat]:
+    """Recorder statistics rows ({"start": epoch s, "sum"}) -> CostStat."""
+    return [
+        CostStat(start=datetime.fromtimestamp(row["start"], UTC), sum=row["sum"])
+        for row in rows
+        if row.get("sum") is not None
+    ]
+
+
 def baseline_from_stat(state: float, total: float) -> float:
     """Recover the energy baseline from an imported row (sum = index - baseline)."""
     return round(state - total, 4)
 
 
 def resumed_cost(
-    last_start: datetime, last_sum: float, index: float, rate: float
+    last_start: datetime, last_sum: float, index: float, rate: float | None
 ) -> dict[str, Any]:
     """Cost state that continues an existing cost statistic whose rates are lost.
 
     The old segments can't be recovered, so keep the hours up to `last_start` as they
     are (`floor`) and price everything above `index` (the meter index at that hour)
-    at `rate`, on top of `last_sum`.
+    at `rate`, on top of `last_sum`. With cost tracking off (`rate` None), the first
+    rate set later applies from `index`.
     """
     return {
-        "segments": [[index, rate]],
+        "segments": [[index, rate]] if rate is not None else [],
         "last_index": index,
         "offset": last_sum,
         "floor": last_start.isoformat(),
