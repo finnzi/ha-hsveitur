@@ -52,6 +52,7 @@ from .statistics import (
     has_gap,
     initial_baseline,
     migrate_state,
+    pad_realigned,
     resumed_cost,
     stats_from_rows,
     with_rate,
@@ -125,11 +126,11 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                 cursor = self._state["cursor"]
                 if not cursor or newest_time > datetime.fromisoformat(cursor):
                     self._state["cursor"] = newest_time.isoformat()
-            # The first chunk starts at the oldest hour; later chunks follow the cursor.
-            self._state.pop("realign", None)
             self._state["backfilled_to"] = end.isoformat()
             await self._store.async_save(self._state)
             start = end
+        if self._state.pop("realign", None):  # kept until every chunk is through
+            await self._store.async_save(self._state)
         return latest
 
     async def _oldest_stat_hour(self) -> datetime | None:
@@ -202,6 +203,8 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                     baseline = initial_baseline(automatic[0])
                 self._state["baselines"][meter_id] = baseline
             stats = build_hourly_stats(automatic, baseline)
+            if self._state.get("realign"):
+                stats = pad_realigned(stats)
             name = automatic[0].delivery_point_name or meter_id
             async_add_external_statistics(
                 self.hass,

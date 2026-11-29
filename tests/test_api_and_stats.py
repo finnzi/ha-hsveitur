@@ -10,6 +10,7 @@ from hsveitur.statistics import (
     build_hourly_stats,
     initial_baseline,
     migrate_state,
+    pad_realigned,
     stat_hour,
 )
 
@@ -126,3 +127,13 @@ def test_reversed_range_answer_is_just_empty():
     # What the live API returns for dateto before datefrom with valid keys.
     body = '{"Info":{"TotalNoRows":0,"NextPage":"None"},"UsageData":[]}'
     assert _get(200, body) == []
+
+
+def test_pad_realigned_covers_the_two_stale_hours():
+    _, _, readings = parse_response(PAGE)
+    stats = build_hourly_stats(readings, initial_baseline(readings[0]))
+    padded = pad_realigned(stats)
+    assert padded[: len(stats)] == stats
+    assert [s.start.hour for s in padded[len(stats) :]] == [0, 1]
+    assert {s.sum for s in padded[len(stats) - 1 :]} == {stats[-1].sum}
+    assert pad_realigned([]) == []

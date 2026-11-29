@@ -216,6 +216,9 @@ async def test_v1_store_reimports_history_two_hours_earlier(
     # Row h now closes hour h - 2, with the same sums as before.
     for h in range(6):
         assert energy[h - 2]["sum"] == 1.0 + h
+    # The 2 newest old hours are flattened rather than left with higher, older sums.
+    assert energy[4]["sum"] == energy[5]["sum"] == 6.0
+    assert all(kwh >= 0 for kwh in per_hour(energy).values())
     saved = hass_storage[store_key(entry.entry_id)]
     assert saved["version"] == 2
     assert "realign" not in saved["data"] and saved["data"]["cursor"]
