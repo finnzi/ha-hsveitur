@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-from homeassistant.components.sensor import (
-    SensorDeviceClass,
-    SensorEntity,
-    SensorStateClass,
-)
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -41,7 +37,9 @@ class MeterIndexSensor(CoordinatorEntity[HsVeiturCoordinator], SensorEntity):
     _attr_has_entity_name = True
     _attr_name = "Energy"
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    # No state class on purpose: the index only moves when a day of readings
+    # arrives, so HA's own statistic for it would put each day's kWh in one hour.
+    # The hourly history is the imported hsveitur:energy_<meter> statistic.
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_suggested_display_precision = 2
 

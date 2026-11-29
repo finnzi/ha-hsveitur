@@ -17,7 +17,7 @@ the **Energy dashboard**.
 > line. It has had limited human review. Read the code before trusting it with your
 > credentials, and expect rough edges. Issues and pull requests are welcome.
 >
-> **Status: early / experimental (v0.2.0).** The API client and statistics logic are
+> **Status: early / experimental (v0.3.0).** The API client and statistics logic are
 > tested, including a live call against the real API. The Home Assistant side (config
 > flow, coordinator, sensor, statistics import) is written but has not yet been
 > verified end to end in a running instance. Unofficial; not affiliated with HS Veitur.
@@ -30,9 +30,15 @@ the **Energy dashboard**.
   meter's cumulative reading, so the Energy dashboard shows correct hourly history.
 - On first setup it backfills history (default 12 months, 0-30 configurable) in the
   background, in sequential chunks, resumable after a restart.
-- Creates one device per meter with a `total_increasing` kWh sensor holding the latest
-  meter reading.
+- Creates one device per meter with a kWh sensor holding the latest meter reading.
+  It has no state class, so HA keeps no long-term statistic for it: readings arrive
+  a day at a time, and that statistic would show each day's kWh in a single hour.
+  Use `hsveitur:energy_<meter_id>` in the Energy dashboard. If you upgraded from 0.2.0
+  or earlier, Developer tools > Statistics offers to delete the sensor's old statistic.
 - Re-authentication flow if the keys stop working.
+- Removing and re-adding the integration continues the existing statistics rather
+  than starting them over. Cost already priced is kept, and new hours are priced at the
+  current rate.
 - Optional **cost tracking** with your own prices (see below).
 
 ## Cost tracking (custom pricing)
@@ -53,7 +59,9 @@ statistic in the Energy dashboard's grid consumption settings.
 Notes: fixed monthly fees are not included, only per-kWh charges. Rates are fixed
 values, so spot-price tariffs are not supported. When you change a rate it applies from
 the newest data onwards; hours already priced keep their old rate. Cost starts when you
-first set a rate and is not back-filled for earlier history.
+first set a rate and is not back-filled for earlier history. If you turn cost tracking
+off and later on again, the hours in between are priced at the rate you set when turning
+it back on, each in its own hour.
 
 ## Requirements
 
@@ -113,6 +121,8 @@ Design notes:
 - Only rows with `data_source == "Sjálfvirkar mælingar"` (automatic smart-meter readings)
   and type `A+` (import) are used.
 - Iceland is UTC all year, so the API's timestamps are treated as UTC.
+- A row dated T closes the hour that **started at T - 2 h** (see API quirks), so it is
+  filed under that hour.
 
 ## API quirks (measured, not documented)
 
@@ -126,6 +136,16 @@ Reality differs:
   pages (10 000 worked) and few calls. Bad credentials fail instantly with HTTP 400.
 - `Info.NextPage` is broken (points at the water endpoint) and leaks credentials; ignored.
 - History starts 2023-03-01; hourly data only since smart meters were installed.
+- Row dates are 2 hours after the hour they measure: an EV charger that ran from 17:00
+  UTC (per its own power readings in Home Assistant) shows up on the rows dated 19:00
+  onwards. This held in both November and July, so it is not daylight saving.
+  Releases up to and including 0.2.0 filed every hour 2 h late. After upgrading (or
+  when re-adding the integration on top of statistics from those releases), the next
+  poll re-imports the energy history once at the right hours (one slow call per year
+  of history), and the cost rows move 2 h earlier with it. Statistics written at the
+  right hours are recorded as such, so a later re-add continues them without a
+  re-import.
+- A reversed date range with valid keys returns HTTP 200 with no rows, not an error.
 
 ## Development
 
@@ -140,6 +160,7 @@ docker compose run --rm tests        # Python 3.14 + pytest-homeassistant-custom
 ## Roadmap
 
 - [ ] Verify the Home Assistant side end to end in the dev instance
-- [ ] Config flow / coordinator tests with `pytest-homeassistant-custom-component`
+- [ ] Config flow tests with `pytest-homeassistant-custom-component` (coordinator tests
+      exist in `tests/ha/`)
 - [ ] Backfill: retry with a smaller chunk on timeout
 - [ ] CI: ruff, pytest, hassfest, HACS validation
