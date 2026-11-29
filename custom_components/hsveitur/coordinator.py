@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
@@ -34,7 +34,6 @@ from .const import (
     DEFAULT_BACKFILL_MONTHS,
     DOMAIN,
     MAX_CHUNK,
-    OVERLAP,
     STATISTICS_SOURCE,
     UPDATE_INTERVAL,
 )
@@ -44,6 +43,7 @@ from .statistics import (
     build_cost_stats,
     build_hourly_stats,
     effective_rate,
+    fetch_start,
     initial_baseline,
     migrate_state,
     with_rate,
@@ -90,10 +90,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         months = self.config_entry.data.get(
             CONF_BACKFILL_MONTHS, DEFAULT_BACKFILL_MONTHS
         )
-        if self._state["cursor"]:
-            start = datetime.fromisoformat(self._state["cursor"]) - OVERLAP
-        else:
-            start = now - timedelta(days=30 * months)
+        start = fetch_start(self._state, now, months)
         realign = bool(self._state.get("realign"))
         if realign and (oldest := await self._oldest_stat_hour()) is not None:
             start = min(start, oldest)

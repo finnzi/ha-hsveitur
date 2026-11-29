@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .api import Reading
-from .const import VAT_RATE
+from .const import OVERLAP, VAT_RATE
 
 # A row dated T holds the meter index at the end of the hour starting T - 2 h.
 # Found by comparing the hourly kWh against an EV charger's own power readings in
@@ -24,6 +24,17 @@ def stat_hour(time: datetime) -> datetime:
     """Start (tz-aware UTC) of the statistics hour that a reading dated `time` closes."""
     hour = time.replace(minute=0, second=0, microsecond=0, tzinfo=UTC)
     return hour - READING_HOUR_OFFSET
+
+
+def fetch_start(state: dict[str, Any], now: datetime, months: int) -> datetime:
+    """Where the next poll starts fetching (naive API time).
+
+    Never returns `now` or later, so a poll always asks for at least OVERLAP, even
+    when the user chose 0 months of history.
+    """
+    if state.get("cursor"):
+        return datetime.fromisoformat(state["cursor"]) - OVERLAP
+    return now - max(timedelta(days=30 * months), OVERLAP)
 
 
 def migrate_state(data: dict[str, Any], old_version: int) -> dict[str, Any]:
