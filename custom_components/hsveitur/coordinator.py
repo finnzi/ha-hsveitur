@@ -7,12 +7,16 @@ import logging
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
+from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
     StatisticData,
     StatisticMeanType,
     StatisticMetaData,
 )
-from homeassistant.components.recorder.statistics import async_add_external_statistics
+from homeassistant.components.recorder.statistics import (
+    async_add_external_statistics,
+    statistics_during_period,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -35,17 +39,26 @@ from .const import (
     UPDATE_INTERVAL,
 )
 from .statistics import (
+    STATE_VERSION,
     RateSegment,
     build_cost_stats,
     build_hourly_stats,
     effective_rate,
     initial_baseline,
+    migrate_state,
     with_rate,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 type HsVeiturConfigEntry = ConfigEntry[HsVeiturCoordinator]
+
+
+class _StateStore(Store[dict]):
+    async def _async_migrate_func(
+        self, old_major_version: int, old_minor_version: int, old_data: dict
+    ) -> dict:
+        return migrate_state(old_data, old_major_version)
 
 
 class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
@@ -64,7 +77,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             update_interval=UPDATE_INTERVAL,
         )
         self._client = client
-        self._store: Store[dict] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
+        self._store = _StateStore(hass, STATE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self._state: dict | None = None  # {"cursor": iso | None, "baselines": {}}
 
     async def _async_update_data(self) -> dict[str, Reading]:
@@ -81,6 +94,9 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             start = datetime.fromisoformat(self._state["cursor"]) - OVERLAP
         else:
             start = now - timedelta(days=30 * months)
+        realign = bool(self._state.get("realign"))
+        if realign and (oldest := await self._oldest_stat_hour()) is not None:
+            start = min(start, oldest)
 
         latest: dict[str, Reading] = dict(self.data or {})
         first = True
@@ -105,9 +121,35 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                 cursor = self._state["cursor"]
                 if not cursor or newest_time > datetime.fromisoformat(cursor):
                     self._state["cursor"] = newest_time.isoformat()
+            # The first chunk starts at the oldest hour; later chunks follow the cursor.
+            self._state.pop("realign", None)
             await self._store.async_save(self._state)
             start = end
         return latest
+
+    async def _oldest_stat_hour(self) -> datetime | None:
+        """Oldest imported energy hour, as naive API time (for re-aligning history)."""
+        assert self._state is not None
+        ids = {
+            f"{STATISTICS_SOURCE}:energy_{meter_id}"
+            for meter_id in self._state["baselines"]
+        }
+        if not ids:
+            return None
+        rows = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            datetime(2000, 1, 1, tzinfo=UTC),
+            None,
+            ids,
+            "month",
+            None,
+            {"state"},
+        )
+        starts = [r[0]["start"] for r in rows.values() if r]
+        if not starts:
+            return None
+        return datetime.fromtimestamp(min(starts), UTC).replace(tzinfo=None)
 
     def _import(self, readings: list[Reading]) -> None:
         assert self._state is not None

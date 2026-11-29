@@ -3,7 +3,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from hsveitur.api import parse_response
-from hsveitur.statistics import build_hourly_stats, initial_baseline
+from hsveitur.statistics import (
+    build_hourly_stats,
+    initial_baseline,
+    migrate_state,
+    stat_hour,
+)
 
 PAGE = json.loads((Path(__file__).parent / "fixtures" / "usage_page.json").read_text())
 
@@ -32,9 +37,10 @@ def test_stats_use_index_and_skip_manual():
     base = initial_baseline(readings[0])
     assert base == 50048.4
     stats = build_hourly_stats(readings, base)
-    assert [s.start.hour for s in stats] == [0, 1]  # manual row skipped
+    assert [s.start.hour for s in stats] == [22, 23]  # manual row skipped
     assert stats[0].sum == 0.77 and stats[1].sum == 1.39
-    assert stats[0].start == datetime(2026, 11, 20, 0, tzinfo=UTC)
+    # The row dated 00:00 closes the hour that started at 22:00 the day before.
+    assert stats[0].start == datetime(2026, 11, 19, 22, tzinfo=UTC)
 
 
 def test_stats_idempotent_on_overlap():
@@ -43,3 +49,27 @@ def test_stats_idempotent_on_overlap():
     once = build_hourly_stats(readings, base)
     twice = build_hourly_stats(readings + readings[:2], base)
     assert once == twice
+
+
+def test_reading_lands_two_hours_earlier():
+    # Seen in prod: an EV charger running from 17:00 shows up on the 19:00 row.
+    assert stat_hour(datetime(2026, 11, 26, 19, 0)) == datetime(
+        2026, 11, 26, 17, tzinfo=UTC
+    )
+    assert stat_hour(datetime(2026, 7, 7, 1, 30)) == datetime(
+        2026, 7, 6, 23, tzinfo=UTC
+    )
+
+
+def test_migrate_v1_forces_full_realigned_reimport():
+    old = {
+        "cursor": "2026-11-27T10:00:00",
+        "backfilled_to": "2026-11-27T12:00:00",
+        "baselines": {"7021613": 50048.4},
+        "cost": {"7021613": {"segments": [[50048.4, 21.29]], "last_index": 50100.0}},
+    }
+    new = migrate_state(old, 1)
+    assert new["cursor"] is None and "backfilled_to" not in new
+    assert new["realign"] is True
+    assert new["baselines"] == old["baselines"] and new["cost"] == old["cost"]
+    assert old["cursor"] == "2026-11-27T10:00:00"  # input not mutated

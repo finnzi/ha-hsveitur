@@ -113,6 +113,8 @@ Design notes:
 - Only rows with `data_source == "Sjálfvirkar mælingar"` (automatic smart-meter readings)
   and type `A+` (import) are used.
 - Iceland is UTC all year, so the API's timestamps are treated as UTC.
+- A row dated T closes the hour that **started at T - 2 h** (see API quirks), so it is
+  filed under that hour.
 
 ## API quirks (measured, not documented)
 
@@ -126,6 +128,12 @@ Reality differs:
   pages (10 000 worked) and few calls. Bad credentials fail instantly with HTTP 400.
 - `Info.NextPage` is broken (points at the water endpoint) and leaks credentials; ignored.
 - History starts 2023-03-01; hourly data only since smart meters were installed.
+- Row dates are 2 hours after the hour they measure: an EV charger that ran from 17:00
+  UTC (per its own power readings in Home Assistant) shows up on the rows dated 19:00
+  onwards. This held in both November and July, so it is not daylight saving.
+  Versions up to 0.2.0 filed every hour 2 h late. After upgrading, the next poll
+  re-imports the whole history once at the right hours (one slow call per year of history).
+- A reversed date range with valid keys returns HTTP 200 with no rows, not an error.
 
 ## Development
 

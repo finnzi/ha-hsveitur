@@ -3,10 +3,42 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from .api import Reading
 from .const import VAT_RATE
+
+# A row dated T holds the meter index at the end of the hour starting T - 2 h.
+# Found by comparing the hourly kWh against an EV charger's own power readings in
+# Home Assistant: on 2026-11-26 and 2026-07-07 the charger ran from 17:00 UTC, but
+# the extra kWh showed up on the rows dated 19:00 onwards. The lag was the same in
+# winter and summer, so it is a fixed offset, not a daylight-saving effect.
+READING_HOUR_OFFSET = timedelta(hours=2)
+
+# Store layout version. 2: statistics shifted by READING_HOUR_OFFSET.
+STATE_VERSION = 2
+
+
+def stat_hour(time: datetime) -> datetime:
+    """Start (tz-aware UTC) of the statistics hour that a reading dated `time` closes."""
+    hour = time.replace(minute=0, second=0, microsecond=0, tzinfo=UTC)
+    return hour - READING_HOUR_OFFSET
+
+
+def migrate_state(data: dict[str, Any], old_version: int) -> dict[str, Any]:
+    """Upgrade a saved coordinator state to STATE_VERSION.
+
+    v1 -> v2: every hour was filed 2 h late. Forget how far we fetched (but keep the
+    baselines and cost segments) so the next poll re-imports the whole history at
+    the right hours. `realign` asks it to start at the oldest imported hour.
+    """
+    data = dict(data)
+    if old_version < 2:
+        data["cursor"] = None
+        data.pop("backfilled_to", None)
+        data["realign"] = True
+    return data
 
 
 @dataclass(frozen=True)
@@ -33,8 +65,7 @@ def build_hourly_stats(
     for reading in sorted(readings, key=lambda r: r.time):
         if automatic_only and not reading.is_automatic:
             continue
-        hour = reading.time.replace(minute=0, second=0, microsecond=0, tzinfo=UTC)
-        by_hour[hour] = reading
+        by_hour[stat_hour(reading.time)] = reading
     return [
         HourlyStat(
             start=hour,
