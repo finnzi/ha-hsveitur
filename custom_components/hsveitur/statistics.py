@@ -143,9 +143,19 @@ def cost_at(index: float, segments: list[RateSegment]) -> float:
 
 
 def build_cost_stats(
-    stats: list[HourlyStat], segments: list[RateSegment]
+    stats: list[HourlyStat],
+    segments: list[RateSegment],
+    offset: float = 0.0,
+    after: datetime | None = None,
 ) -> list[CostStat]:
-    return [CostStat(start=s.start, sum=cost_at(s.state, segments)) for s in stats]
+    """Cost stats for `stats`. `offset` is added to every sum, and hours at or
+    before `after` are dropped, so an earlier, already priced history is never
+    overwritten (see `resumed_cost`)."""
+    return [
+        CostStat(start=s.start, sum=round(offset + cost_at(s.state, segments), 4))
+        for s in stats
+        if after is None or s.start > after
+    ]
 
 
 def has_gap(last_index: float | None, first_index: float) -> bool:
@@ -169,3 +179,25 @@ def stats_from_rows(rows: list[dict[str, Any]]) -> list[HourlyStat]:
         for row in rows
         if row.get("state") is not None and row.get("sum") is not None
     ]
+
+
+def baseline_from_stat(state: float, total: float) -> float:
+    """Recover the energy baseline from an imported row (sum = index - baseline)."""
+    return round(state - total, 4)
+
+
+def resumed_cost(
+    last_start: datetime, last_sum: float, index: float, rate: float
+) -> dict[str, Any]:
+    """Cost state that continues an existing cost statistic whose rates are lost.
+
+    The old segments can't be recovered, so keep the hours up to `last_start` as they
+    are (`floor`) and price everything above `index` (the meter index at that hour)
+    at `rate`, on top of `last_sum`.
+    """
+    return {
+        "segments": [[index, rate]],
+        "last_index": index,
+        "offset": last_sum,
+        "floor": last_start.isoformat(),
+    }

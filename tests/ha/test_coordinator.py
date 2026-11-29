@@ -17,6 +17,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
+from custom_components.hsveitur import async_remove_entry
 from custom_components.hsveitur.api import AUTOMATIC_SOURCE, Reading
 from custom_components.hsveitur.const import (
     CONF_BACKFILL_MONTHS,
@@ -27,7 +28,7 @@ from custom_components.hsveitur.const import (
     CONF_PUBLIC_KEY,
     DOMAIN,
 )
-from custom_components.hsveitur.coordinator import HsVeiturCoordinator
+from custom_components.hsveitur.coordinator import HsVeiturCoordinator, store_key
 
 METER = "7021613"
 DAY = datetime(2026, 11, 20)
@@ -127,3 +128,36 @@ async def test_cost_off_then_on_prices_the_gap_hour_by_hour(
     assert cost == {h: 10.0 for h in range(-1, 2)} | {h: 20.0 for h in range(2, 10)}
     energy = per_hour(await hourly(hass, ENERGY))
     assert energy == {h: 1.0 for h in range(-1, 10)}
+
+
+async def test_readd_continues_existing_statistics(
+    recorder_mock, hass: HomeAssistant, hass_storage
+) -> None:
+    old_entry = make_entry(hass, rate=10.0)
+    old = HsVeiturCoordinator(hass, old_entry, FakeClient())
+    await poll(hass, old, readings(range(6)))
+    energy_before = await hourly(hass, ENERGY)
+    cost_before = await hourly(hass, COST)
+
+    # Remove and re-add: the Store is deleted, the recorder keeps the statistics.
+    assert store_key(old_entry.entry_id) in hass_storage
+    await async_remove_entry(hass, old_entry)
+    assert store_key(old_entry.entry_id) not in hass_storage
+    entry = make_entry(hass, rate=20.0)
+    new = HsVeiturCoordinator(hass, entry, FakeClient())
+    # The new backfill overlaps the old hours but doesn't reach the first reading,
+    # so the baseline can't be re-derived from the data and must come from the recorder.
+    await poll(hass, new, readings(range(3, 9)))
+
+    energy = await hourly(hass, ENERGY)
+    for hour, row in energy_before.items():
+        assert energy[hour]["sum"] == row["sum"]  # same baseline, same sums
+    assert per_hour(energy) == {h: 1.0 for h in range(-1, 7)}
+
+    cost = await hourly(hass, COST)
+    for hour, row in cost_before.items():
+        assert cost[hour]["sum"] == row["sum"]  # priced history is kept
+    # Old hours at 10 ISK/kWh, the new ones continue on top at 20.
+    assert per_hour(cost) == {h: 10.0 for h in range(-1, 4)} | {
+        h: 20.0 for h in range(4, 7)
+    }

@@ -33,6 +33,9 @@ the **Energy dashboard**.
 - Creates one device per meter with a `total_increasing` kWh sensor holding the latest
   meter reading.
 - Re-authentication flow if the keys stop working.
+- Removing and re-adding the integration continues the existing statistics rather
+  than starting them over. Cost already priced is kept, and new hours are priced at the
+  current rate.
 - Optional **cost tracking** with your own prices (see below).
 
 ## Cost tracking (custom pricing)

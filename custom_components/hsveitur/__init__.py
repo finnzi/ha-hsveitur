@@ -5,10 +5,12 @@ from __future__ import annotations
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 
 from .api import HsVeiturClient
 from .const import CONF_CUSTOMER_ID, CONF_PRIVATE_KEY, CONF_PUBLIC_KEY, DOMAIN
-from .coordinator import HsVeiturConfigEntry, HsVeiturCoordinator
+from .coordinator import HsVeiturConfigEntry, HsVeiturCoordinator, store_key
+from .statistics import STATE_VERSION
 
 PLATFORMS = [Platform.SENSOR]
 
@@ -34,6 +36,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HsVeiturConfigEntry) -> 
 
 async def async_unload_entry(hass: HomeAssistant, entry: HsVeiturConfigEntry) -> bool:
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: HsVeiturConfigEntry) -> None:
+    """Delete the saved state. A re-add continues from the recorder instead."""
+    await Store(hass, STATE_VERSION, store_key(entry.entry_id)).async_remove()
 
 
 async def _async_reload(hass: HomeAssistant, entry: HsVeiturConfigEntry) -> None:

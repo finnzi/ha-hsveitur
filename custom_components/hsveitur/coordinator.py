@@ -44,6 +44,7 @@ from .statistics import (
     STATE_VERSION,
     HourlyStat,
     RateSegment,
+    baseline_from_stat,
     build_cost_stats,
     build_hourly_stats,
     effective_rate,
@@ -51,6 +52,7 @@ from .statistics import (
     has_gap,
     initial_baseline,
     migrate_state,
+    resumed_cost,
     stats_from_rows,
     with_rate,
 )
@@ -83,7 +85,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             update_interval=UPDATE_INTERVAL,
         )
         self._client = client
-        self._store = _StateStore(hass, STATE_VERSION, f"{DOMAIN}.{entry.entry_id}")
+        self._store = _StateStore(hass, STATE_VERSION, store_key(entry.entry_id))
         self._state: dict | None = None  # {"cursor": iso | None, "baselines": {}}
 
     async def _async_update_data(self) -> dict[str, Reading]:
@@ -188,7 +190,16 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                 continue
             baseline = self._state["baselines"].get(meter_id)
             if baseline is None:
-                baseline = initial_baseline(automatic[0])
+                # A re-added entry has a fresh Store: continue the existing statistic.
+                last = await self._last_row(_energy_id(meter_id))
+                if (
+                    last
+                    and last.get("state") is not None
+                    and last.get("sum") is not None
+                ):
+                    baseline = baseline_from_stat(last["state"], last["sum"])
+                else:
+                    baseline = initial_baseline(automatic[0])
                 self._state["baselines"][meter_id] = baseline
             stats = build_hourly_stats(automatic, baseline)
             name = automatic[0].delivery_point_name or meter_id
@@ -225,6 +236,28 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             return []
         return stats_from_rows(await self._energy_rows(meter_id, after, before))
 
+    async def _resume_cost(
+        self, meter_id: str, rate: float, stats: list[HourlyStat]
+    ) -> dict | None:
+        """Cost state that continues an existing cost statistic (Store lost on re-add).
+
+        The old rate segments are gone, so earlier hours stay as they are and
+        everything after the last cost row is priced at the current rate.
+        """
+        last = await self._last_row(_cost_id(meter_id))
+        if last is None or last.get("sum") is None:
+            return None
+        start = datetime.fromtimestamp(last["start"], UTC)
+        energy = stats_from_rows(
+            await self._energy_rows(meter_id, start, start + timedelta(hours=1))
+        )
+        if energy:
+            index = energy[0].state
+        else:  # no energy row for that hour: start pricing at the first new hour
+            later = [s for s in stats if s.start > start] or stats[-1:]
+            index = later[0].state
+        return resumed_cost(start, last["sum"], index, rate)
+
     async def _import_cost(
         self,
         meter_id: str,
@@ -237,9 +270,13 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         rate = self._rate()
         if rate is None:
             return
-        cost = self._state.setdefault("cost", {}).setdefault(
-            meter_id, {"segments": [], "last_index": None}
-        )
+        costs = self._state.setdefault("cost", {})
+        if meter_id not in costs:
+            costs[meter_id] = await self._resume_cost(meter_id, rate, stats) or {
+                "segments": [],
+                "last_index": None,
+            }
+        cost = costs[meter_id]
         segments = [RateSegment(*seg) for seg in cost["segments"]]
         # A new rate applies from the newest index already priced onwards.
         at_index = cost["last_index"]
@@ -266,9 +303,20 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             ),
             [
                 StatisticData(start=c.start, state=c.sum, sum=c.sum)
-                for c in build_cost_stats(to_price, segments)
+                for c in build_cost_stats(
+                    to_price,
+                    segments,
+                    cost.get("offset", 0.0),
+                    datetime.fromisoformat(cost["floor"])
+                    if cost.get("floor")
+                    else None,
+                )
             ],
         )
+
+
+def store_key(entry_id: str) -> str:
+    return f"{DOMAIN}.{entry_id}"
 
 
 def _energy_id(meter_id: str) -> str:

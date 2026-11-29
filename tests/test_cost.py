@@ -4,10 +4,12 @@ from itertools import pairwise
 from hsveitur.statistics import (
     HourlyStat,
     RateSegment,
+    baseline_from_stat,
     build_cost_stats,
     cost_at,
     effective_rate,
     has_gap,
+    resumed_cost,
     stats_from_rows,
     with_rate,
 )
@@ -90,3 +92,20 @@ def test_stats_from_recorder_rows():
         {"start": start.timestamp() + 3600, "state": None, "sum": None},
     ]
     assert stats_from_rows(rows) == [HourlyStat(start, 106.0, 6.0)]
+
+
+def test_baseline_recovered_from_last_stat():
+    # sum = round(index - baseline, 4), so the baseline comes back exactly.
+    assert baseline_from_stat(50049.79, 1.39) == 50048.4
+
+
+def test_resumed_cost_continues_on_top_and_keeps_history():
+    last = datetime(2026, 11, 20, 2, tzinfo=UTC)
+    state = resumed_cost(last, 500.0, 103.0, 20.0)
+    segs = [RateSegment(*seg) for seg in state["segments"]]
+    after = datetime.fromisoformat(state["floor"])
+    hours = [_hour(h, 100.0 + h) for h in range(1, 6)]
+    stats = build_cost_stats(hours, segs, state["offset"], after)
+    # Hours 1-2 were priced before (unknown rates) and are not rewritten.
+    assert [c.start.hour for c in stats] == [3, 4, 5]
+    assert [c.sum for c in stats] == [500.0, 520.0, 540.0]
