@@ -99,7 +99,9 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         months = self.config_entry.data.get(
             CONF_BACKFILL_MONTHS, DEFAULT_BACKFILL_MONTHS
         )
-        start = fetch_start(self._state, now, months)
+        start, full = fetch_start(self._state, now, months)
+        if full:
+            self._state["full_backfill_at"] = now.isoformat()
         if self._state.get("realign") and (oldest := await self._oldest_stat_hour()):
             start = min(start, oldest)
 

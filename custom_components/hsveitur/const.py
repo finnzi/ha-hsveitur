@@ -20,6 +20,9 @@ DEFAULT_BACKFILL_MONTHS = 12
 UPDATE_INTERVAL = timedelta(hours=6)
 # Re-read this much already-imported data on every poll (imports are idempotent).
 OVERLAP = timedelta(days=2)
+# Until the first reading arrives, re-ask for the whole history at most this often
+# (an empty answer may be temporary), and otherwise resume after the last chunk.
+FULL_BACKFILL_RETRY = timedelta(days=1)
 # Largest date range requested in a single call during backfill.
 MAX_CHUNK = timedelta(days=365)
 # Delay between sequential backfill calls, to be polite to HS Veitur.

@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .api import Reading
-from .const import OVERLAP, VAT_RATE
+from .const import FULL_BACKFILL_RETRY, OVERLAP, VAT_RATE
 
 # A row dated T holds the meter index at the end of the hour starting T - 2 h.
 # Found by comparing the hourly kWh against an EV charger's own power readings in
@@ -26,19 +26,28 @@ def stat_hour(time: datetime) -> datetime:
     return hour - READING_HOUR_OFFSET
 
 
-def fetch_start(state: dict[str, Any], now: datetime, months: int) -> datetime:
-    """Where the next poll starts fetching (naive API time).
+def fetch_start(
+    state: dict[str, Any], now: datetime, months: int
+) -> tuple[datetime, bool]:
+    """Where the next poll starts fetching (naive API time), and whether that is
+    the full history window.
 
     Never returns `now` or later, so a poll always asks for at least OVERLAP, even
     when the user chose 0 months of history.
     """
     if state.get("cursor"):
-        return datetime.fromisoformat(state["cursor"]) - OVERLAP
-    # No readings yet: resume after the last chunk that came back (even if empty),
-    # instead of re-asking for the whole history on every poll.
-    if state.get("backfilled_to"):
-        return datetime.fromisoformat(state["backfilled_to"]) - OVERLAP
-    return now - max(timedelta(days=30 * months), OVERLAP)
+        return datetime.fromisoformat(state["cursor"]) - OVERLAP, False
+    # No readings yet. An empty answer may be temporary, so re-ask for the whole
+    # history, but at most once per FULL_BACKFILL_RETRY: in between, resume after
+    # the last chunk that came back (or that an interrupted backfill reached).
+    tried = state.get("full_backfill_at")
+    if (
+        state.get("backfilled_to")
+        and tried
+        and now - datetime.fromisoformat(tried) < FULL_BACKFILL_RETRY
+    ):
+        return datetime.fromisoformat(state["backfilled_to"]) - OVERLAP, False
+    return now - max(timedelta(days=30 * months), OVERLAP), True
 
 
 def migrate_state(data: dict[str, Any], old_version: int) -> dict[str, Any]:
