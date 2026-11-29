@@ -8,7 +8,13 @@ from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 
 from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.models import (
+    StatisticData,
+    StatisticMeanType,
+    StatisticMetaData,
+)
 from homeassistant.components.recorder.statistics import (
+    async_add_external_statistics,
     statistics_during_period,
 )
 from homeassistant.core import HomeAssistant
@@ -57,8 +63,10 @@ class FakeClient:
 
     def __init__(self) -> None:
         self.next: list[Reading] = []
+        self.starts: list[datetime] = []
 
     async def get_readings(self, start: datetime, end: datetime) -> list[Reading]:
+        self.starts.append(start)
         return self.next
 
 
@@ -161,3 +169,54 @@ async def test_readd_continues_existing_statistics(
     assert per_hour(cost) == {h: 10.0 for h in range(-1, 4)} | {
         h: 20.0 for h in range(4, 7)
     }
+
+
+async def test_v1_store_reimports_history_two_hours_earlier(
+    recorder_mock, hass: HomeAssistant, hass_storage
+) -> None:
+    # What version 0.2.0 left behind: each row dated T filed under hour T.
+    async_add_external_statistics(
+        hass,
+        StatisticMetaData(
+            has_sum=True,
+            mean_type=StatisticMeanType.NONE,
+            name="HS Veitur Example 1",
+            source=DOMAIN,
+            statistic_id=ENERGY,
+            unit_class="energy",
+            unit_of_measurement="kWh",
+        ),
+        [
+            StatisticData(
+                start=(DAY + timedelta(hours=h)).replace(tzinfo=UTC),
+                state=1000.0 + h,
+                sum=1.0 + h,
+            )
+            for h in range(6)
+        ],
+    )
+    await async_wait_recording_done(hass)
+    entry = make_entry(hass, rate=None)
+    hass_storage[store_key(entry.entry_id)] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": store_key(entry.entry_id),
+        "data": {
+            "cursor": (DAY + timedelta(hours=5)).isoformat(),
+            "baselines": {METER: 999.0},
+        },
+    }
+    client = FakeClient()
+    coordinator = HsVeiturCoordinator(hass, entry, client)
+    await poll(hass, coordinator, readings(range(6)))
+
+    # The fetch went back to the oldest imported hour, not just the last 2 days.
+    assert client.starts[0] <= DAY
+    energy = await hourly(hass, ENERGY)
+    # Row h now closes hour h - 2, with the same sums as before.
+    for h in range(6):
+        assert energy[h - 2]["sum"] == 1.0 + h
+    saved = hass_storage[store_key(entry.entry_id)]
+    assert saved["version"] == 2
+    assert "realign" not in saved["data"] and saved["data"]["cursor"]
+    assert saved["data"]["baselines"] == {METER: 999.0}
