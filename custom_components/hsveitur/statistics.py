@@ -185,14 +185,25 @@ def build_cost_stats(
     ]
 
 
-def has_gap(last_index: float | None, first_index: float) -> bool:
+def has_gap(
+    last_index: float | None,
+    first_index: float,
+    last_hour: datetime | None = None,
+    first_hour: datetime | None = None,
+) -> bool:
     """True when fetched data starts above the newest index already priced.
 
     That happens when cost tracking was off for a while (energy kept importing,
     cost did not) or when cost resumes after a re-add. The hours in between have
-    no cost rows yet and must be priced too, or they land in one hour.
+    no cost rows yet and must be priced too, or they land in one hour. When the
+    fetched hours directly follow the last priced hour (the next backfill chunk),
+    there is nothing in between.
     """
-    return last_index is not None and first_index > last_index + 1e-6
+    if last_index is None or first_index <= last_index + 1e-6:
+        return False
+    if last_hour is not None and first_hour is not None:
+        return first_hour > last_hour + timedelta(hours=1)
+    return True
 
 
 def stats_from_rows(rows: list[dict[str, Any]]) -> list[HourlyStat]:
@@ -227,4 +238,5 @@ def resumed_cost(
         "last_index": index,
         "offset": last_sum,
         "floor": last_start.isoformat(),
+        "last_hour": last_start.isoformat(),
     }

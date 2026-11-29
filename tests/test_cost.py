@@ -70,6 +70,10 @@ def test_gap_detection():
     assert not has_gap(105.0, 104.0)  # normal overlapping re-fetch
     assert not has_gap(105.0, 105.0)
     assert has_gap(105.0, 106.0)  # cost was off while energy moved on
+    # The next backfill chunk starts right after the last priced hour: no gap.
+    h1 = datetime(2026, 11, 20, 1, tzinfo=UTC)
+    assert not has_gap(105.0, 106.0, h1, datetime(2026, 11, 20, 2, tzinfo=UTC))
+    assert has_gap(105.0, 108.0, h1, datetime(2026, 11, 20, 4, tzinfo=UTC))
 
 
 def test_cost_off_then_on_prices_each_gap_hour():

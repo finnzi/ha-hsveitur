@@ -243,3 +243,36 @@ async def test_readd_over_v1_statistics_realigns_them(
     for h in range(6):
         assert energy[h - 2]["sum"] == 1.0 + h
     assert all(kwh >= 0 for kwh in per_hour(energy).values())
+
+
+async def test_readd_prices_first_new_hour_without_energy_row(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    # A cost statistic ends at hour 1 (500 ISK), but there is no energy row then.
+    async_add_external_statistics(
+        hass,
+        StatisticMetaData(
+            has_sum=True,
+            mean_type=StatisticMeanType.NONE,
+            name="HS Veitur Example 1 cost",
+            source=DOMAIN,
+            statistic_id=COST,
+            unit_class=None,
+            unit_of_measurement="ISK",
+        ),
+        [
+            StatisticData(
+                start=(DAY + timedelta(hours=1)).replace(tzinfo=UTC),
+                state=500.0,
+                sum=500.0,
+            )
+        ],
+    )
+    await async_wait_recording_done(hass)
+    coordinator = HsVeiturCoordinator(hass, make_entry(hass, rate=10.0), FakeClient())
+    await poll(hass, coordinator, readings(range(4, 7)))  # stat hours 2-4 only
+
+    cost = await hourly(hass, COST)
+    assert cost[1]["sum"] == 500.0  # kept
+    # Every new hour, the first one included, is priced: 1 kWh x 10 ISK.
+    assert per_hour(cost) == {2: 10.0, 3: 10.0, 4: 10.0}

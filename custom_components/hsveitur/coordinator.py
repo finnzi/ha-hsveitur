@@ -56,6 +56,7 @@ from .statistics import (
     migrate_state,
     pad_realigned,
     resumed_cost,
+    stat_hour,
     stats_from_rows,
     with_rate,
 )
@@ -261,18 +262,26 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             opts.get(CONF_INCLUDE_VAT, True),
         )
 
-    async def _gap_stats(self, meter_id: str, before: datetime) -> list[HourlyStat]:
-        """Energy hours after the last cost row and before `before`, from the recorder."""
-        last = await self._last_row(_cost_id(meter_id))
-        if last is None:
-            return []
-        after = datetime.fromtimestamp(last["start"], UTC) + timedelta(hours=1)
+    async def _gap_stats(
+        self, meter_id: str, last_hour: datetime | None, before: datetime
+    ) -> list[HourlyStat]:
+        """Energy hours after the last priced hour and before `before`, from the recorder."""
+        if last_hour is None:  # state from before last_hour was tracked
+            last = await self._last_row(_cost_id(meter_id))
+            if last is None:
+                return []
+            last_hour = datetime.fromtimestamp(last["start"], UTC)
+        after = last_hour + timedelta(hours=1)
         if after >= before:
             return []
         return stats_from_rows(await self._energy_rows(meter_id, after, before))
 
     async def _resume_cost(
-        self, meter_id: str, rate: float, stats: list[HourlyStat]
+        self,
+        meter_id: str,
+        rate: float,
+        automatic: list[Reading],
+        stats: list[HourlyStat],
     ) -> dict | None:
         """Cost state that continues an existing cost statistic (Store lost on re-add).
 
@@ -288,9 +297,9 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         )
         if energy:
             index = energy[0].state
-        else:  # no energy row for that hour: start pricing at the first new hour
-            later = [s for s in stats if s.start > start] or stats[-1:]
-            index = later[0].state
+        else:  # no energy row for that hour: price from the first new reading on
+            later = [r for r in automatic if stat_hour(r.time) > start]
+            index = initial_baseline(later[0]) if later else stats[-1].state
         return resumed_cost(start, last["sum"], index, rate)
 
     async def _import_cost(
@@ -307,7 +316,9 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             return
         costs = self._state.setdefault("cost", {})
         if meter_id not in costs:
-            costs[meter_id] = await self._resume_cost(meter_id, rate, stats) or {
+            costs[meter_id] = await self._resume_cost(
+                meter_id, rate, automatic, stats
+            ) or {
                 "segments": [],
                 "last_index": None,
             }
@@ -315,16 +326,23 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         segments = [RateSegment(*seg) for seg in cost["segments"]]
         # A new rate applies from the newest index already priced onwards.
         at_index = cost["last_index"]
+        last_hour = (
+            datetime.fromisoformat(cost["last_hour"]) if cost.get("last_hour") else None
+        )
         to_price = stats
-        if has_gap(at_index, stats[0].state):
+        if has_gap(at_index, stats[0].state, last_hour, stats[0].start):
             # Cost was off while energy kept importing: price the hours in between
             # too (at the current rate), so they don't all land in one hour.
-            to_price = await self._gap_stats(meter_id, stats[0].start) + stats
+            to_price = (
+                await self._gap_stats(meter_id, last_hour, stats[0].start) + stats
+            )
         if at_index is None:
             at_index = initial_baseline(automatic[0])
         segments = with_rate(segments, rate, at_index)
         cost["segments"] = [[seg.from_index, seg.rate] for seg in segments]
         cost["last_index"] = max(at_index, stats[-1].state)
+        newest = to_price[-1].start
+        cost["last_hour"] = max(newest, last_hour or newest).isoformat()
         async_add_external_statistics(
             self.hass,
             StatisticMetaData(
