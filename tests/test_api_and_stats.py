@@ -1,8 +1,11 @@
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-from hsveitur.api import parse_response
+import pytest
+from fake_http import FakeSession
+from hsveitur.api import ApiError, HsVeiturClient, parse_response
 from hsveitur.statistics import (
     build_hourly_stats,
     initial_baseline,
@@ -73,3 +76,36 @@ def test_migrate_v1_forces_full_realigned_reimport():
     assert new["realign"] is True
     assert new["baselines"] == old["baselines"] and new["cost"] == old["cost"]
     assert old["cursor"] == "2026-11-27T10:00:00"  # input not mutated
+
+
+def _client(status: int, body: str) -> HsVeiturClient:
+    return HsVeiturClient(FakeSession(status, body), "pub", "priv", "0000000000")
+
+
+def test_non_dict_payload_is_an_api_error():
+    with pytest.raises(ApiError):
+        parse_response([])
+    with pytest.raises(ApiError):
+        parse_response({"Info": {}, "UsageData": "oops"})
+
+
+def test_malformed_row_is_skipped():
+    page = json.loads(json.dumps(PAGE))
+    page["UsageData"][0]["date"] = "not a date"
+    page["UsageData"][1].pop("meter_id")
+    page["UsageData"].append("garbage")
+    total, on_page, readings = parse_response(page)
+    assert (total, on_page) == (3, 4)
+    assert [r.time.hour for r in readings] == [2]
+
+
+def _get(status: int, body: str):
+    client = _client(status, body)
+    return asyncio.run(
+        client.get_readings(datetime(2026, 11, 20), datetime(2026, 11, 21))
+    )
+
+
+def test_html_body_is_an_api_error():
+    with pytest.raises(ApiError, match="Invalid response"):
+        _get(200, "<html>Server error</html>")

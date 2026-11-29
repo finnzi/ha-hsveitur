@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -13,6 +14,8 @@ from .const import API_TIMEOUT_SECONDS, API_URL, PAGE_SIZE
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%S"
 ROW_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 AUTOMATIC_SOURCE = "Sjálfvirkar mælingar"
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class HsVeiturError(Exception):
@@ -44,19 +47,33 @@ class Reading:
         return self.data_source == AUTOMATIC_SOURCE
 
 
-def parse_response(payload: dict[str, Any]) -> tuple[int, int, list[Reading]]:
-    """Return (total_rows, rows_on_page, readings). Accepts the real and the documented shape."""
-    values = payload.get("values") if isinstance(payload.get("values"), dict) else payload
-    info = values.get("Info") or {}
+def parse_response(payload: Any) -> tuple[int, int, list[Reading]]:
+    """Return (total_rows, rows_on_page, readings). Accepts the real and the documented shape.
+
+    A response of the wrong shape raises ApiError. A single malformed row is skipped:
+    statistics come from the cumulative index, so a missing row loses nothing.
+    """
+    if not isinstance(payload, dict):
+        raise ApiError("Unexpected response from HS Veitur")
+    values = (
+        payload.get("values") if isinstance(payload.get("values"), dict) else payload
+    )
+    info = values.get("Info")
     rows = values.get("UsageData") or []
+    if not isinstance(rows, list):
+        raise ApiError("Unexpected response from HS Veitur")
     readings = []
+    skipped = 0
     for row in rows:
+        if not isinstance(row, dict):
+            skipped += 1
+            continue
         if row.get("type_data") != "Rafmagn" or row.get("type") != "A+":
             continue
         if row.get("index_value") is None:
             continue
-        readings.append(
-            Reading(
+        try:
+            reading = Reading(
                 time=datetime.strptime(row["date"], ROW_DATE_FORMAT),
                 meter_id=str(row["meter_id"]),
                 delivery_point_id=str(row.get("delivery_point_id", "")),
@@ -65,8 +82,18 @@ def parse_response(payload: dict[str, Any]) -> tuple[int, int, list[Reading]]:
                 index_value=float(row["index_value"]),
                 data_source=str(row.get("data_source", "")),
             )
-        )
-    return int(info.get("TotalNoRows") or len(rows)), len(rows), readings
+        except (KeyError, TypeError, ValueError):
+            skipped += 1
+            continue
+        readings.append(reading)
+    if skipped:
+        # Count only: rows contain the customer ID.
+        _LOGGER.debug("Skipped %d malformed usage rows", skipped)
+    try:
+        total = int((info or {}).get("TotalNoRows") or len(rows))
+    except (AttributeError, TypeError, ValueError):
+        total = len(rows)
+    return total, len(rows), readings
 
 
 class HsVeiturClient:
@@ -106,7 +133,10 @@ class HsVeiturClient:
                     raise AuthError("HS Veitur rejected the credentials")
                 if resp.status != 200:
                     raise ApiError(f"HS Veitur returned HTTP {resp.status}")
-                return await resp.json(content_type=None)
+                try:
+                    return await resp.json(content_type=None)
+                except ValueError as err:  # not JSON, e.g. an HTML error page
+                    raise ApiError("Invalid response from HS Veitur") from err
         except TimeoutError as err:
             raise ApiError("Timed out waiting for HS Veitur") from err
         except aiohttp.ClientError as err:
