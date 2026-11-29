@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from fake_http import FakeSession
-from hsveitur.api import ApiError, HsVeiturClient, parse_response
+from hsveitur.api import ApiError, AuthError, HsVeiturClient, parse_response
 from hsveitur.statistics import (
     build_hourly_stats,
     initial_baseline,
@@ -109,3 +109,20 @@ def _get(status: int, body: str):
 def test_html_body_is_an_api_error():
     with pytest.raises(ApiError, match="Invalid response"):
         _get(200, "<html>Server error</html>")
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_rejected_keys_are_an_auth_error(status):
+    with pytest.raises(AuthError):
+        _get(status, "")
+
+
+def test_server_error_is_an_api_error_not_auth():
+    with pytest.raises(ApiError, match="HTTP 500"):
+        _get(500, "")
+
+
+def test_reversed_range_answer_is_just_empty():
+    # What the live API returns for dateto before datefrom with valid keys.
+    body = '{"Info":{"TotalNoRows":0,"NextPage":"None"},"UsageData":[]}'
+    assert _get(200, body) == []

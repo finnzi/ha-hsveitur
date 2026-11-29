@@ -129,6 +129,10 @@ class HsVeiturClient:
                 params=params,
                 timeout=aiohttp.ClientTimeout(total=API_TIMEOUT_SECONDS),
             ) as resp:
+                # 400 is how the API rejects bad keys. It is the only 400 seen: a
+                # malformed request with valid keys (dateto before datefrom) got
+                # HTTP 200 with no rows in a live probe (2026-11-28). So a 400 here
+                # means the keys, and re-authentication is the right response.
                 if resp.status in (400, 401, 403):
                     raise AuthError("HS Veitur rejected the credentials")
                 if resp.status != 200:
