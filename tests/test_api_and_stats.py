@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -129,11 +129,16 @@ def test_reversed_range_answer_is_just_empty():
     assert _get(200, body) == []
 
 
-def test_pad_realigned_covers_the_two_stale_hours():
+def test_pad_realigned_flattens_only_stale_rows():
     _, _, readings = parse_response(PAGE)
     stats = build_hourly_stats(readings, initial_baseline(readings[0]))
-    padded = pad_realigned(stats)
+    last = stats[-1].start
+    stale = [last + timedelta(hours=2), last + timedelta(hours=1), last]
+    padded = pad_realigned(stats, stale)
     assert padded[: len(stats)] == stats
-    assert [s.start.hour for s in padded[len(stats) :]] == [0, 1]
+    assert [s.start - last for s in padded[len(stats) :]] == [
+        timedelta(hours=1),
+        timedelta(hours=2),
+    ]
     assert {s.sum for s in padded[len(stats) - 1 :]} == {stats[-1].sum}
-    assert pad_realigned([]) == []
+    assert pad_realigned(stats, []) == stats  # nothing old: nothing invented

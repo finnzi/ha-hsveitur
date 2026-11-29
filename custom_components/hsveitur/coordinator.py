@@ -18,6 +18,7 @@ from homeassistant.components.recorder.models import (
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
+    list_statistic_ids,
     statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -41,6 +42,7 @@ from .const import (
     UPDATE_INTERVAL,
 )
 from .statistics import (
+    READING_HOUR_OFFSET,
     STATE_VERSION,
     HourlyStat,
     RateSegment,
@@ -91,9 +93,12 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
 
     async def _async_update_data(self) -> dict[str, Reading]:
         if self._state is None:
+            # A fresh Store (first setup or a re-add) realigns too: a re-add may sit
+            # on top of statistics that 0.2.0 or earlier filed 2 h late.
             self._state = await self._store.async_load() or {
                 "cursor": None,
                 "baselines": {},
+                "realign": True,
             }
         now = datetime.now(UTC).replace(tzinfo=None)
         months = self.config_entry.data.get(
@@ -139,9 +144,17 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         """Oldest imported energy hour, as naive API time (for re-aligning history)."""
         assert self._state is not None
         ids = {_energy_id(meter_id) for meter_id in self._state["baselines"]}
+        if not ids:  # fresh Store: look for statistics left by an earlier entry
+            listed = await self._recorder_job(list_statistic_ids, None, "sum")
+            ids = {
+                m["statistic_id"]
+                for m in listed
+                if m["statistic_id"].startswith(f"{STATISTICS_SOURCE}:energy_")
+            }
         if not ids:
             return None
-        rows = await self._recorder_job(
+        # Find the oldest month cheaply, then the exact hour within it.
+        months = await self._recorder_job(
             statistics_during_period,
             datetime(2000, 1, 1, tzinfo=UTC),
             None,
@@ -150,10 +163,21 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             None,
             {"state"},
         )
-        starts = [r[0]["start"] for r in rows.values() if r]
+        starts = [r[0]["start"] for r in months.values() if r]
         if not starts:
             return None
-        return datetime.fromtimestamp(min(starts), UTC).replace(tzinfo=None)
+        month = datetime.fromtimestamp(min(starts), UTC)
+        hours = await self._recorder_job(
+            statistics_during_period,
+            month,
+            month + timedelta(days=32),
+            ids,
+            "hour",
+            None,
+            {"state"},
+        )
+        first = min((r[0]["start"] for r in hours.values() if r), default=min(starts))
+        return datetime.fromtimestamp(first, UTC).replace(tzinfo=None)
 
     async def _recorder_job[T](self, func: Callable[..., T], *args: Any) -> T:
         """Run a recorder query in the recorder's executor."""
@@ -206,7 +230,13 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                 self._state["baselines"][meter_id] = baseline
             stats = build_hourly_stats(automatic, baseline)
             if self._state.get("realign"):
-                stats = pad_realigned(stats)
+                after = stats[-1].start + timedelta(hours=1)
+                stale = await self._energy_rows(
+                    meter_id, after, after + READING_HOUR_OFFSET
+                )
+                stats = pad_realigned(
+                    stats, [datetime.fromtimestamp(r["start"], UTC) for r in stale]
+                )
             name = automatic[0].delivery_point_name or meter_id
             async_add_external_statistics(
                 self.hass,

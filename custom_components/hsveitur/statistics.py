@@ -100,20 +100,21 @@ def build_hourly_stats(
     ]
 
 
-def pad_realigned(stats: list[HourlyStat]) -> list[HourlyStat]:
-    """Cover the hours a v1 re-import leaves behind.
+def pad_realigned(stats: list[HourlyStat], stale: list[datetime]) -> list[HourlyStat]:
+    """Cover the old rows a re-aligning re-import leaves behind.
 
-    After shifting, the newest READING_HOUR_OFFSET hours of the old import still
-    hold later (higher) sums until new rows arrive, which shows as a negative hour.
-    Fill them with the newest sum (no consumption); real data overwrites them later.
+    After shifting, the old import's rows for the hours just after the newest new
+    hour (`stale`, read from the recorder) still hold later, higher sums until new
+    rows arrive, which shows as a negative hour. Rewrite them with the newest sum
+    (no consumption); real data overwrites them later.
     """
     if not stats:
         return stats
     last = stats[-1]
-    hours = int(READING_HOUR_OFFSET / timedelta(hours=1))
     return stats + [
-        HourlyStat(last.start + timedelta(hours=h), last.state, last.sum)
-        for h in range(1, hours + 1)
+        HourlyStat(start, last.state, last.sum)
+        for start in sorted(stale)
+        if start > last.start
     ]
 
 

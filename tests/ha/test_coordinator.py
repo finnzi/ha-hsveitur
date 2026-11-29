@@ -171,10 +171,8 @@ async def test_readd_continues_existing_statistics(
     }
 
 
-async def test_v1_store_reimports_history_two_hours_earlier(
-    recorder_mock, hass: HomeAssistant, hass_storage
-) -> None:
-    # What version 0.2.0 left behind: each row dated T filed under hour T.
+async def add_v1_energy(hass: HomeAssistant) -> None:
+    """What version 0.2.0 left behind: each row dated T filed under hour T."""
     async_add_external_statistics(
         hass,
         StatisticMetaData(
@@ -196,6 +194,12 @@ async def test_v1_store_reimports_history_two_hours_earlier(
         ],
     )
     await async_wait_recording_done(hass)
+
+
+async def test_v1_store_reimports_history_two_hours_earlier(
+    recorder_mock, hass: HomeAssistant, hass_storage
+) -> None:
+    await add_v1_energy(hass)
     entry = make_entry(hass, rate=None)
     hass_storage[store_key(entry.entry_id)] = {
         "version": 1,
@@ -223,3 +227,19 @@ async def test_v1_store_reimports_history_two_hours_earlier(
     assert saved["version"] == 2
     assert "realign" not in saved["data"] and saved["data"]["cursor"]
     assert saved["data"]["baselines"] == {METER: 999.0}
+
+
+async def test_readd_over_v1_statistics_realigns_them(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    # Removed on 0.2.0, re-added on this version: no Store, old 2 h late rows.
+    await add_v1_energy(hass)
+    client = FakeClient()
+    coordinator = HsVeiturCoordinator(hass, make_entry(hass, rate=None), client)
+    await poll(hass, coordinator, readings(range(6)))
+
+    assert client.starts[0] == DAY  # the exact oldest hour, not the month start
+    energy = await hourly(hass, ENERGY)
+    for h in range(6):
+        assert energy[h - 2]["sum"] == 1.0 + h
+    assert all(kwh >= 0 for kwh in per_hour(energy).values())
