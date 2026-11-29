@@ -100,21 +100,22 @@ def build_hourly_stats(
     ]
 
 
-def pad_realigned(stats: list[HourlyStat], stale: list[datetime]) -> list[HourlyStat]:
-    """Cover the old rows a re-aligning re-import leaves behind.
+def stale_dips(rows: list[HourlyStat]) -> list[HourlyStat]:
+    """Corrections for old rows that re-aligning the history left behind.
 
-    After shifting, the old import's rows for the hours just after the newest new
-    hour (`stale`, read from the recorder) still hold later, higher sums until new
-    rows arrive, which shows as a negative hour. Rewrite them with the newest sum
-    (no consumption); real data overwrites them later.
+    Moving every reading READING_HOUR_OFFSET earlier leaves an old row in place
+    wherever no new row lands on its hour: next to a gap in the readings, and after
+    the newest one. Such a row holds either the right total already, or a lower one
+    than the row before it, which shows as a negative hour followed by the same
+    amount again. Give those the previous row's values.
+
+    Only a drop that the next row recovers from counts, so a real one (a reset or
+    replaced meter) is left alone. `rows` must be in time order.
     """
-    if not stats:
-        return stats
-    last = stats[-1]
-    return stats + [
-        HourlyStat(start, last.state, last.sum)
-        for start in sorted(stale)
-        if start > last.start
+    return [
+        HourlyStat(row.start, before.state, before.sum)
+        for before, row, after in zip(rows, rows[1:], rows[2:], strict=False)
+        if row.sum < before.sum - 1e-6 and after.sum >= before.sum - 1e-6
     ]
 
 

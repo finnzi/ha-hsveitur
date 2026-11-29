@@ -195,7 +195,7 @@ async def test_readd_over_aligned_statistics_fetches_only_the_window(
     assert per_hour(energy) == {h: 1.0 for h in range(-1, 7)}
 
 
-async def add_v1_energy(hass: HomeAssistant) -> None:
+async def add_v1_energy(hass: HomeAssistant, hours=range(6)) -> None:
     """What version 0.2.0 left behind: each row dated T filed under hour T."""
     async_add_external_statistics(
         hass,
@@ -214,7 +214,7 @@ async def add_v1_energy(hass: HomeAssistant) -> None:
                 state=1000.0 + h,
                 sum=1.0 + h,
             )
-            for h in range(6)
+            for h in hours
         ],
     )
     await async_wait_recording_done(hass)
@@ -271,7 +271,7 @@ async def test_readd_over_v1_statistics_realigns_them(
     assert all(kwh >= 0 for kwh in per_hour(energy).values())
 
 
-async def add_v1_cost(hass: HomeAssistant) -> None:
+async def add_v1_cost(hass: HomeAssistant, hours=range(6)) -> None:
     """0.2.0's cost rows next to add_v1_energy: 10 ISK/kWh, also filed 2 h late."""
     async_add_external_statistics(
         hass,
@@ -290,7 +290,7 @@ async def add_v1_cost(hass: HomeAssistant) -> None:
                 state=10.0 * (1 + h),
                 sum=10.0 * (1 + h),
             )
-            for h in range(6)
+            for h in hours
         ],
     )
     await async_wait_recording_done(hass)
@@ -436,3 +436,103 @@ async def test_readd_prices_first_new_hour_without_energy_row(
     assert cost[1]["sum"] == 500.0  # kept
     # Every new hour, the first one included, is priced: 1 kWh x 10 ISK.
     assert per_hour(cost) == {2: 10.0, 3: 10.0, 4: 10.0}
+
+
+# Readings with a hole: nothing for hours 4-6. Re-filing each row 2 h earlier leaves
+# old rows at hours 2-3 (and 8-9) with no new row to overwrite them.
+GAPPY = [0, 1, 2, 3, 7, 8, 9]
+
+
+def assert_repaired(rows: dict[int, dict], last_sum: float) -> None:
+    assert all(kwh >= 0 for kwh in per_hour(rows).values()), per_hour(rows)
+    assert rows[max(rows)]["sum"] == last_sum
+
+
+async def test_readd_over_v1_statistics_with_gaps_has_no_negative_hours(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    await add_v1_energy(hass, GAPPY)
+    await add_v1_cost(hass, GAPPY)
+    coordinator = HsVeiturCoordinator(hass, make_entry(hass, rate=10.0), FakeClient())
+    await poll(hass, coordinator, readings(GAPPY))
+
+    energy = await hourly(hass, ENERGY)
+    assert_repaired(energy, 10.0)
+    # The leftover at hour 2 shows the newest value before it (the row at hour 1).
+    assert energy[2]["sum"] == energy[2 - 1]["sum"] == 4.0
+    assert energy[2]["state"] == energy[1]["state"]
+    assert_repaired(await hourly(hass, COST), 100.0)
+
+
+async def test_v1_store_with_gaps_has_no_negative_hours(
+    recorder_mock, hass: HomeAssistant, hass_storage
+) -> None:
+    await add_v1_energy(hass, GAPPY)
+    await add_v1_cost(hass, GAPPY)
+    entry = make_entry(hass, rate=10.0)
+    hass_storage[store_key(entry.entry_id)] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": store_key(entry.entry_id),
+        "data": {
+            "cursor": (DAY + timedelta(hours=9)).isoformat(),
+            "baselines": {METER: 999.0},
+            "cost": {METER: {"segments": [[999.0, 10.0]], "last_index": 1009.0}},
+        },
+    }
+    coordinator = HsVeiturCoordinator(hass, entry, FakeClient())
+    await poll(hass, coordinator, readings(GAPPY))
+
+    assert_repaired(await hourly(hass, ENERGY), 10.0)
+    assert_repaired(await hourly(hass, COST), 100.0)
+
+
+async def test_dips_left_by_0_3_0_are_repaired_once_without_refetching(
+    recorder_mock, hass: HomeAssistant, hass_storage
+) -> None:
+    # What 0.3.0 left behind: aligned statistics with a leftover row at hour 2.
+    sums = {0: 1.0, 1: 4.0, 2: 3.0, 3: 4.0, 5: 6.0}
+    async_add_external_statistics(
+        hass,
+        StatisticMetaData(
+            has_sum=True,
+            mean_type=StatisticMeanType.NONE,
+            name="HS Veitur Example 1",
+            source=DOMAIN,
+            statistic_id=ENERGY,
+            unit_class="energy",
+            unit_of_measurement="kWh",
+        ),
+        [
+            StatisticData(
+                start=(DAY + timedelta(hours=h)).replace(tzinfo=UTC),
+                state=999.0 + total,
+                sum=total,
+            )
+            for h, total in sums.items()
+        ],
+    )
+    await async_wait_recording_done(hass)
+    hass_storage[ALIGNED_KEY] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": ALIGNED_KEY,
+        "data": {"ids": [ENERGY]},
+    }
+    entry = make_entry(hass, rate=None)
+    cursor = DAY + timedelta(hours=7)
+    hass_storage[store_key(entry.entry_id)] = {
+        "version": 2,
+        "minor_version": 1,
+        "key": store_key(entry.entry_id),
+        "data": {"cursor": cursor.isoformat(), "baselines": {METER: 999.0}},
+    }
+    client = FakeClient()
+    coordinator = HsVeiturCoordinator(hass, entry, client)
+    await poll(hass, coordinator, [])
+
+    assert client.starts[0] == cursor - timedelta(days=2)  # no re-import
+    energy = await hourly(hass, ENERGY)
+    assert {h: r["sum"] for h, r in energy.items()} == sums | {2: 4.0}
+    assert energy[2]["state"] == 1003.0
+    assert hass_storage[store_key(entry.entry_id)]["data"]["repaired"] is True
