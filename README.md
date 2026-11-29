@@ -30,8 +30,11 @@ the **Energy dashboard**.
   meter's cumulative reading, so the Energy dashboard shows correct hourly history.
 - On first setup it backfills history (default 12 months, 0-30 configurable) in the
   background, in sequential chunks, resumable after a restart.
-- Creates one device per meter with a `total_increasing` kWh sensor holding the latest
-  meter reading.
+- Creates one device per meter with a kWh sensor holding the latest meter reading.
+  It has no state class, so HA keeps no long-term statistic for it: readings arrive
+  a day at a time, and that statistic would show each day's kWh in a single hour.
+  Use `hsveitur:energy_<meter_id>` in the Energy dashboard. If you upgraded from 0.2.0
+  or earlier, Developer tools > Statistics offers to delete the sensor's old statistic.
 - Re-authentication flow if the keys stop working.
 - Removing and re-adding the integration continues the existing statistics rather
   than starting them over. Cost already priced is kept, and new hours are priced at the
