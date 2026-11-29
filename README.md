@@ -144,7 +144,9 @@ Reality differs:
   poll re-imports the energy history once at the right hours (one slow call per year
   of history), and the cost rows move 2 h earlier with it. Statistics written at the
   right hours are recorded as such, so a later re-add continues them without a
-  re-import.
+  re-import. Moving rows leaves old ones behind next to gaps in the readings, so one
+  pass then flattens them; 0.3.0 lacked it and showed negative hours there, which
+  0.3.1 repairs on its first poll.
 - A reversed date range with valid keys returns HTTP 200 with no rows, not an error.
 
 ## Development

@@ -55,9 +55,9 @@ from .statistics import (
     has_gap,
     initial_baseline,
     migrate_state,
-    pad_realigned,
     resumed_cost,
     shift_cost,
+    stale_dips,
     stat_hour,
     stats_from_rows,
     with_rate,
@@ -190,7 +190,50 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             await self._store.async_save(self._state)
         self._realign = set()
         await aligned_statistics(self.hass).add(self._written_ids())
+        if not self._state.get("repaired") and self._written_ids():
+            await self._repair_dips()
         return latest
+
+    async def _repair_dips(self) -> None:
+        """Once per entry, flatten the rows a realign left behind (`stale_dips`).
+
+        Runs after a realign, and on installs that 0.3.0 already realigned. Uses
+        only the recorder, so running it again after an interruption is harmless.
+        """
+        assert self._state is not None
+        recorder = get_instance(self.hass)
+        # Reads and writes run on separate threads: wait for this poll's writes.
+        await recorder.async_block_till_done()
+        ids = self._written_ids()
+        listed = await self._recorder_job(list_statistic_ids, ids)
+        for meta in listed:
+            statistic_id = meta["statistic_id"]
+            found = await self._recorder_job(
+                statistics_during_period,
+                _EPOCH,
+                None,
+                {statistic_id},
+                "hour",
+                None,
+                {"state", "sum"},
+            )
+            fixed = stale_dips(stats_from_rows(found.get(statistic_id, [])))
+            if not fixed:
+                continue
+            meter_id = statistic_id.split("_", 1)[1]
+            build = (
+                _energy_metadata
+                if statistic_id == _energy_id(meter_id)
+                else _cost_metadata
+            )
+            async_add_external_statistics(
+                self.hass,
+                build(meter_id, meta.get("name") or f"HS Veitur {meter_id}"),
+                [StatisticData(start=s.start, state=s.state, sum=s.sum) for s in fixed],
+            )
+        await recorder.async_block_till_done()
+        self._state["repaired"] = True
+        await self._store.async_save(self._state)
 
     def _written_ids(self) -> set[str]:
         """Statistics this entry writes, all at the right hours once realigned."""
@@ -335,14 +378,6 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                     baseline = initial_baseline(automatic[0])
                 self._state["baselines"][meter_id] = baseline
             stats = build_hourly_stats(automatic, baseline)
-            if _energy_id(meter_id) in self._realign:
-                after = stats[-1].start + timedelta(hours=1)
-                stale = await self._energy_rows(
-                    meter_id, after, after + READING_HOUR_OFFSET
-                )
-                stats = pad_realigned(
-                    stats, [datetime.fromtimestamp(r["start"], UTC) for r in stale]
-                )
             name = automatic[0].delivery_point_name or meter_id
             # Both read the recorder before this import's energy write: the recorder
             # runs writes and reads in separate threads, in no fixed order.
@@ -357,15 +392,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                 costs[meter_id] = resumed
             async_add_external_statistics(
                 self.hass,
-                StatisticMetaData(
-                    has_sum=True,
-                    mean_type=StatisticMeanType.NONE,
-                    name=f"HS Veitur {name}",
-                    source=STATISTICS_SOURCE,
-                    statistic_id=_energy_id(meter_id),
-                    unit_class="energy",
-                    unit_of_measurement="kWh",
-                ),
+                _energy_metadata(meter_id, f"HS Veitur {name}"),
                 [StatisticData(start=s.start, state=s.state, sum=s.sum) for s in stats],
             )
             await self._import_cost(meter_id, name, automatic, stats)
@@ -479,6 +506,18 @@ def _energy_id(meter_id: str) -> str:
 
 def _cost_id(meter_id: str) -> str:
     return f"{STATISTICS_SOURCE}:cost_{meter_id}"
+
+
+def _energy_metadata(meter_id: str, name: str) -> StatisticMetaData:
+    return StatisticMetaData(
+        has_sum=True,
+        mean_type=StatisticMeanType.NONE,
+        name=name,
+        source=STATISTICS_SOURCE,
+        statistic_id=_energy_id(meter_id),
+        unit_class="energy",
+        unit_of_measurement="kWh",
+    )
 
 
 def _cost_metadata(meter_id: str, name: str) -> StatisticMetaData:
