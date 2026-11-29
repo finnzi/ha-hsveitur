@@ -120,6 +120,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                     self._state["cursor"] = newest_time.isoformat()
             # The first chunk starts at the oldest hour; later chunks follow the cursor.
             self._state.pop("realign", None)
+            self._state["backfilled_to"] = end.isoformat()
             await self._store.async_save(self._state)
             start = end
         return latest

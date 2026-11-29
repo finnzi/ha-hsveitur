@@ -34,6 +34,10 @@ def fetch_start(state: dict[str, Any], now: datetime, months: int) -> datetime:
     """
     if state.get("cursor"):
         return datetime.fromisoformat(state["cursor"]) - OVERLAP
+    # No readings yet: resume after the last chunk that came back (even if empty),
+    # instead of re-asking for the whole history on every poll.
+    if state.get("backfilled_to"):
+        return datetime.fromisoformat(state["backfilled_to"]) - OVERLAP
     return now - max(timedelta(days=30 * months), OVERLAP)
 
 

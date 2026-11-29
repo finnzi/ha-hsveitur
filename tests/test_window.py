@@ -17,3 +17,13 @@ def test_first_poll_backfills_the_chosen_months():
 def test_cursor_wins():
     state = {"cursor": "2026-11-27T10:00:00"}
     assert fetch_start(state, NOW, 12) == datetime(2026, 11, 25, 10, 0)
+
+
+def test_no_readings_yet_resumes_after_the_last_chunk():
+    state = {"cursor": None, "backfilled_to": "2026-11-28T06:00:00"}
+    assert fetch_start(state, NOW, 12) == datetime(2026, 11, 26, 6, 0)
+
+
+def test_cursor_beats_backfilled_to():
+    state = {"cursor": "2026-11-20T00:00:00", "backfilled_to": "2026-11-28T06:00:00"}
+    assert fetch_start(state, NOW, 12) == datetime(2026, 11, 18, 0, 0)
