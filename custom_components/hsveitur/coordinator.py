@@ -65,12 +65,53 @@ _LOGGER = logging.getLogger(__name__)
 
 type HsVeiturConfigEntry = ConfigEntry[HsVeiturCoordinator]
 
+ALIGNED_KEY = f"{DOMAIN}.aligned"
+_DATA_ALIGNED = f"{DOMAIN}_aligned"
+
 
 class _StateStore(Store[dict]):
     async def _async_migrate_func(
         self, old_major_version: int, old_minor_version: int, old_data: dict
     ) -> dict:
         return migrate_state(old_data, old_major_version)
+
+
+class AlignedStatistics:
+    """Statistic IDs known to be filed at the right hours (see READING_HOUR_OFFSET).
+
+    Shared by all entries and kept when an entry is removed, so that a re-add can
+    tell statistics this version wrote (continue them as they are) from ones that
+    0.2.0 or earlier filed 2 h late (realign them).
+    """
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._store = Store[dict](hass, 1, ALIGNED_KEY)
+        self._ids: set[str] | None = None
+        self._lock = asyncio.Lock()
+
+    async def _load(self) -> set[str]:
+        if self._ids is None:
+            data = await self._store.async_load() or {}
+            self._ids = set(data.get("ids", []))
+        return self._ids
+
+    async def ids(self) -> set[str]:
+        async with self._lock:
+            return set(await self._load())
+
+    async def add(self, new: set[str]) -> None:
+        async with self._lock:
+            ids = await self._load()
+            if new <= ids:
+                return
+            ids |= new
+            await self._store.async_save({"ids": sorted(ids)})
+
+
+def aligned_statistics(hass: HomeAssistant) -> AlignedStatistics:
+    if _DATA_ALIGNED not in hass.data:
+        hass.data[_DATA_ALIGNED] = AlignedStatistics(hass)
+    return hass.data[_DATA_ALIGNED]
 
 
 class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
@@ -91,16 +132,21 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         self._client = client
         self._store = _StateStore(hass, STATE_VERSION, store_key(entry.entry_id))
         self._state: dict | None = None  # {"cursor": iso | None, "baselines": {}}
+        # Energy statistic IDs still filed 2 h late, while a realign is in progress.
+        self._realign: set[str] = set()
 
     async def _async_update_data(self) -> dict[str, Reading]:
         if self._state is None:
-            # A fresh Store (first setup or a re-add) realigns too: a re-add may sit
-            # on top of statistics that 0.2.0 or earlier filed 2 h late.
-            self._state = await self._store.async_load() or {
-                "cursor": None,
-                "baselines": {},
-                "realign": True,
-            }
+            stored = await self._store.async_load()
+            self._state = stored or {"cursor": None, "baselines": {}}
+            if stored is None or self._state.get("realign"):
+                # A fresh Store (first setup or a re-add) may sit on top of
+                # statistics that 0.2.0 or earlier filed 2 h late; so may a v1 one.
+                self._realign = await self._unaligned_energy_ids()
+                if self._realign:
+                    self._state["realign"] = True
+                else:
+                    self._state.pop("realign", None)
         now = datetime.now(UTC).replace(tzinfo=None)
         months = self.config_entry.data.get(
             CONF_BACKFILL_MONTHS, DEFAULT_BACKFILL_MONTHS
@@ -108,7 +154,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
         start, full = fetch_start(self._state, now, months)
         if full:
             self._state["full_backfill_at"] = now.isoformat()
-        if self._state.get("realign") and (oldest := await self._oldest_stat_hour()):
+        if self._realign and (oldest := await self._oldest_stat_hour(self._realign)):
             start = min(start, oldest)
 
         latest: dict[str, Reading] = dict(self.data or {})
@@ -139,21 +185,30 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
             start = end
         if self._state.pop("realign", None):  # kept until every chunk is through
             await self._store.async_save(self._state)
+        self._realign = set()
+        await aligned_statistics(self.hass).add(self._written_ids())
         return latest
 
-    async def _oldest_stat_hour(self) -> datetime | None:
-        """Oldest imported energy hour, as naive API time (for re-aligning history)."""
+    def _written_ids(self) -> set[str]:
+        """Statistics this entry writes, all at the right hours once realigned."""
         assert self._state is not None
-        ids = {_energy_id(meter_id) for meter_id in self._state["baselines"]}
-        if not ids:  # fresh Store: look for statistics left by an earlier entry
-            listed = await self._recorder_job(list_statistic_ids, None, "sum")
-            ids = {
-                m["statistic_id"]
-                for m in listed
-                if m["statistic_id"].startswith(f"{STATISTICS_SOURCE}:energy_")
-            }
-        if not ids:
-            return None
+        return {_energy_id(m) for m in self._state["baselines"]} | {
+            _cost_id(m) for m in self._state.get("cost", {})
+        }
+
+    async def _unaligned_energy_ids(self) -> set[str]:
+        """Energy statistics in the recorder that no version since 0.2.0 has marked."""
+        listed = await self._recorder_job(list_statistic_ids, None, "sum")
+        aligned = await aligned_statistics(self.hass).ids()
+        return {
+            m["statistic_id"]
+            for m in listed
+            if m["statistic_id"].startswith(f"{STATISTICS_SOURCE}:energy_")
+            and m["statistic_id"] not in aligned
+        }
+
+    async def _oldest_stat_hour(self, ids: set[str]) -> datetime | None:
+        """Oldest hour of `ids`, as naive API time (for re-aligning history)."""
         # Find the oldest month cheaply, then the exact hour within it.
         months = await self._recorder_job(
             statistics_during_period,
@@ -230,7 +285,7 @@ class HsVeiturCoordinator(DataUpdateCoordinator[dict[str, Reading]]):
                     baseline = initial_baseline(automatic[0])
                 self._state["baselines"][meter_id] = baseline
             stats = build_hourly_stats(automatic, baseline)
-            if self._state.get("realign"):
+            if _energy_id(meter_id) in self._realign:
                 after = stats[-1].start + timedelta(hours=1)
                 stale = await self._energy_rows(
                     meter_id, after, after + READING_HOUR_OFFSET

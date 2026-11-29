@@ -39,7 +39,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: HsVeiturConfigEntry) ->
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: HsVeiturConfigEntry) -> None:
-    """Delete the saved state. A re-add continues from the recorder instead."""
+    """Delete the saved state. A re-add continues from the recorder instead.
+
+    The shared record of aligned statistics (`AlignedStatistics`) stays: the
+    statistics themselves stay in the recorder too.
+    """
     await Store(hass, STATE_VERSION, store_key(entry.entry_id)).async_remove()
 
 

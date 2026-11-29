@@ -34,7 +34,11 @@ from custom_components.hsveitur.const import (
     CONF_PUBLIC_KEY,
     DOMAIN,
 )
-from custom_components.hsveitur.coordinator import HsVeiturCoordinator, store_key
+from custom_components.hsveitur.coordinator import (
+    ALIGNED_KEY,
+    HsVeiturCoordinator,
+    store_key,
+)
 
 METER = "7021613"
 DAY = datetime(2026, 11, 20)
@@ -171,6 +175,26 @@ async def test_readd_continues_existing_statistics(
     }
 
 
+async def test_readd_over_aligned_statistics_fetches_only_the_window(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    old_entry = make_entry(hass, rate=None)
+    await poll(
+        hass, HsVeiturCoordinator(hass, old_entry, FakeClient()), readings(range(6))
+    )
+    await async_remove_entry(hass, old_entry)
+
+    client = FakeClient()
+    new = HsVeiturCoordinator(hass, make_entry(hass, rate=None), client)
+    await poll(hass, new, readings(range(3, 9)))
+
+    # This version wrote them, so they are already at the right hours: no going
+    # back to the oldest hour, just the configured window (0 months = 2 days).
+    assert client.starts[0] > DAY
+    energy = await hourly(hass, ENERGY)
+    assert per_hour(energy) == {h: 1.0 for h in range(-1, 7)}
+
+
 async def add_v1_energy(hass: HomeAssistant) -> None:
     """What version 0.2.0 left behind: each row dated T filed under hour T."""
     async_add_external_statistics(
@@ -227,6 +251,8 @@ async def test_v1_store_reimports_history_two_hours_earlier(
     assert saved["version"] == 2
     assert "realign" not in saved["data"] and saved["data"]["cursor"]
     assert saved["data"]["baselines"] == {METER: 999.0}
+    # Marked as aligned only now, so a later re-add won't shift them again.
+    assert hass_storage[ALIGNED_KEY]["data"]["ids"] == [ENERGY]
 
 
 async def test_readd_over_v1_statistics_realigns_them(
