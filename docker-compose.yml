@@ -1,4 +1,4 @@
-# Dev stack. Start HA:   docker compose up -d      (http://localhost:8123)
+# Dev stack. Start HA:   docker compose up -d      (http://127.0.0.1:8123)
 # Run tests:             docker compose run --rm tests
 services:
   homeassistant:
@@ -6,7 +6,7 @@ services:
     container_name: ha-hsveitur-dev
     restart: unless-stopped
     ports:
-      - "8123:8123"
+      - "127.0.0.1:8123:8123"
     environment:
       TZ: Atlantic/Reykjavik
     volumes:
@@ -20,11 +20,14 @@ services:
     image: python:3.14
     working_dir: /repo
     volumes:
-      - .:/repo:z
+      - ./custom_components:/repo/custom_components:ro,z
+      - ./tests:/repo/tests:ro,z
+      - ./pytest.ini:/repo/pytest.ini:ro,z
+      - ./requirements-test.txt:/repo/requirements-test.txt:ro,z
     environment:
       # The container runs as root: don't leave root-owned files in the repo.
       PYTHONDONTWRITEBYTECODE: "1"
       PYTEST_ADDOPTS: "-p no:cacheprovider"
       PIP_NO_CACHE_DIR: "1"
     command: >
-      bash -c "pip install -q -r requirements-test.txt && pytest -q"
+      bash -c "pip install -q -r requirements-test.txt && ruff check . && pytest -q"

@@ -97,7 +97,7 @@ Notes:
 
 ## Status / known gaps
 
-The HA side (config flow, coordinator, sensor, statistics import via
-`async_add_external_statistics` and `StatisticMetaData` fields) was written without a
-running Home Assistant and is **unverified**. Treat it as suspect until exercised in the
-dev instance or in container tests. See the README roadmap for the open items.
+The HA side (config/reauth/options flows, migration, setup/unload, coordinator, sensor,
+and statistics import via `async_add_external_statistics`) is covered by container tests
+in `tests/ha/` against the real Home Assistant recorder, but live end-to-end verification
+in the dev Docker instance UI remains pending. See the README roadmap for open items.

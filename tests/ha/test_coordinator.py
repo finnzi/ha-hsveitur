@@ -4,8 +4,10 @@ import pytest
 
 pytest.importorskip("homeassistant")
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
+from unittest.mock import patch
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
@@ -18,21 +20,31 @@ from homeassistant.components.recorder.statistics import (
     statistics_during_period,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
 from custom_components.hsveitur import async_remove_entry
-from custom_components.hsveitur.api import AUTOMATIC_SOURCE, Reading
+from custom_components.hsveitur.api import (
+    AUTOMATIC_SOURCE,
+    ApiError,
+    AuthError,
+    Reading,
+)
 from custom_components.hsveitur.const import (
     CONF_BACKFILL_MONTHS,
     CONF_CUSTOMER_ID,
+    CONF_ENERGY_RATE,
     CONF_GRID_RATE,
     CONF_INCLUDE_VAT,
     CONF_PRIVATE_KEY,
     CONF_PUBLIC_KEY,
     DOMAIN,
+    RETRY_BACKOFF_INITIAL,
+    UPDATE_INTERVAL,
 )
 from custom_components.hsveitur.coordinator import (
     ALIGNED_KEY,
@@ -40,10 +52,20 @@ from custom_components.hsveitur.coordinator import (
     store_key,
 )
 
-METER = "7021613"
+METER = "1000001"
 DAY = datetime(2026, 11, 20)
+NOW = DAY + timedelta(days=5)
 ENERGY = f"{DOMAIN}:energy_{METER}"
 COST = f"{DOMAIN}:cost_{METER}"
+
+
+@pytest.fixture(autouse=True)
+def freeze_coordinator_clock(monkeypatch):
+    """Freeze coordinator wall clock so tests never depend on real date."""
+    monkeypatch.setattr("custom_components.hsveitur.coordinator._utcnow", lambda: NOW)
+    monkeypatch.setattr(
+        "custom_components.hsveitur.coordinator.CHUNK_DELAY_SECONDS", 0
+    )
 
 
 def readings(hours: range, kwh_per_hour: float = 1.0) -> list[Reading]:
@@ -68,20 +90,25 @@ class FakeClient:
     def __init__(self) -> None:
         self.next: list[Reading] = []
         self.starts: list[datetime] = []
+        self.ends: list[datetime] = []
 
     async def get_readings(self, start: datetime, end: datetime) -> list[Reading]:
         self.starts.append(start)
+        self.ends.append(end)
         return self.next
 
 
-def make_entry(hass: HomeAssistant, rate: float | None) -> MockConfigEntry:
+def make_entry(
+    hass: HomeAssistant, rate: float | None, backfill_months: int = 0
+) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN,
+        version=2,
         data={
             CONF_PUBLIC_KEY: "pub",
             CONF_PRIVATE_KEY: "priv",
             CONF_CUSTOMER_ID: "0000000000",
-            CONF_BACKFILL_MONTHS: 0,
+            CONF_BACKFILL_MONTHS: backfill_months,
         },
         options=options(rate),
     )
@@ -190,7 +217,7 @@ async def test_readd_over_aligned_statistics_fetches_only_the_window(
 
     # This version wrote them, so they are already at the right hours: no going
     # back to the oldest hour, just the configured window (0 months = 2 days).
-    assert client.starts[0] > DAY
+    assert client.starts[0] == NOW - timedelta(days=2)
     energy = await hourly(hass, ENERGY)
     assert per_hour(energy) == {h: 1.0 for h in range(-1, 7)}
 
@@ -239,7 +266,7 @@ async def test_v1_store_reimports_history_two_hours_earlier(
     await poll(hass, coordinator, readings(range(6)))
 
     # The fetch went back to the oldest imported hour, not just the last 2 days.
-    assert client.starts[0] <= DAY
+    assert client.starts[0] == DAY
     energy = await hourly(hass, ENERGY)
     # Row h now closes hour h - 2, with the same sums as before.
     for h in range(6):
@@ -529,6 +556,15 @@ async def test_dips_left_by_0_3_0_are_repaired_once_without_refetching(
     }
     client = FakeClient()
     coordinator = HsVeiturCoordinator(hass, entry, client)
+    repair_calls = 0
+    orig_repair = coordinator._repair_dips
+
+    async def spy_repair(*args, **kwargs):
+        nonlocal repair_calls
+        repair_calls += 1
+        return await orig_repair(*args, **kwargs)
+
+    coordinator._repair_dips = spy_repair
     await poll(hass, coordinator, [])
 
     assert client.starts[0] == cursor - timedelta(days=2)  # no re-import
@@ -536,3 +572,313 @@ async def test_dips_left_by_0_3_0_are_repaired_once_without_refetching(
     assert {h: r["sum"] for h, r in energy.items()} == sums | {2: 4.0}
     assert energy[2]["state"] == 1003.0
     assert hass_storage[store_key(entry.entry_id)]["data"]["repaired"] is True
+    assert repair_calls == 1
+
+    # Second poll must NOT re-scan or repair dips again.
+    await poll(hass, coordinator, [])
+    assert repair_calls == 1
+
+
+async def test_non_automatic_readings_do_not_advance_cursor_or_latest(
+    recorder_mock, hass: HomeAssistant, hass_storage
+) -> None:
+    entry = make_entry(hass, rate=None)
+    coordinator = HsVeiturCoordinator(hass, entry, FakeClient())
+    auto_row = readings(range(1))[0]
+    manual_future = Reading(
+        time=DAY + timedelta(days=4),
+        meter_id=METER,
+        delivery_point_id="1",
+        delivery_point_name="Example 1",
+        delta_value=10.0,
+        index_value=1010.0,
+        data_source="Handvirk aflestur",
+    )
+    await poll(hass, coordinator, [auto_row, manual_future])
+
+    assert coordinator.data[METER] == auto_row
+    saved = hass_storage[store_key(entry.entry_id)]["data"]
+    assert saved["cursor"] == auto_row.time.isoformat()
+
+
+async def test_auth_error_and_api_error_backoff_via_async_refresh(
+    recorder_mock, hass: HomeAssistant, enable_custom_integrations
+) -> None:
+    class FailingClient:
+        def __init__(self) -> None:
+            self.exc: Exception | None = None
+
+        async def get_readings(self, start: datetime, end: datetime) -> list[Reading]:
+            if self.exc:
+                raise self.exc
+            return readings(range(2))
+
+    client = FailingClient()
+    entry = make_entry(hass, rate=None)
+    coordinator = HsVeiturCoordinator(hass, entry, client)
+
+    client.exc = ApiError("boom")
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
+    assert isinstance(coordinator.last_exception, UpdateFailed)
+    assert coordinator.update_interval == RETRY_BACKOFF_INITIAL
+
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == RETRY_BACKOFF_INITIAL * 3
+
+    # Many consecutive failures stay capped at UPDATE_INTERVAL without OverflowError.
+    coordinator._consecutive_failures = 29
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == UPDATE_INTERVAL
+
+    client.exc = None
+    await coordinator.async_refresh()
+    await async_wait_recording_done(hass)
+    assert coordinator.last_update_success is True
+    assert coordinator.update_interval == UPDATE_INTERVAL
+
+    client.exc = AuthError("bad keys")
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
+    assert isinstance(coordinator.last_exception, ConfigEntryAuthFailed)
+
+
+async def test_concurrent_refresh_lock_serializes_polls(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    in_flight = 0
+    max_in_flight = 0
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowClient:
+        async def get_readings(self, start: datetime, end: datetime) -> list[Reading]:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            entered.set()
+            await release.wait()
+            in_flight -= 1
+            return readings(range(2))
+
+    coordinator = HsVeiturCoordinator(hass, make_entry(hass, rate=None), SlowClient())
+    t1 = asyncio.create_task(coordinator._async_update_data())
+    await entered.wait()
+    t2 = asyncio.create_task(coordinator._async_update_data())
+    await asyncio.sleep(0)
+    assert in_flight == 1
+    release.set()
+    await asyncio.gather(t1, t2)
+    await async_wait_recording_done(hass)
+    assert max_in_flight == 1
+
+
+async def test_multi_chunk_backfill_and_interrupted_resume(
+    recorder_mock, hass: HomeAssistant, hass_storage
+) -> None:
+    class ChunkedClient:
+        def __init__(self) -> None:
+            self.ranges: list[tuple[datetime, datetime]] = []
+            self.fail_call: int | None = 2
+
+        async def get_readings(self, start: datetime, end: datetime) -> list[Reading]:
+            self.ranges.append((start, end))
+            if len(self.ranges) == self.fail_call:
+                raise ApiError("chunk 2 timeout")
+            return []
+
+    client = ChunkedClient()
+    entry = make_entry(hass, rate=None, backfill_months=18)
+    coordinator = HsVeiturCoordinator(hass, entry, client)
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    first_end = client.ranges[0][1]
+    assert len(client.ranges) == 2
+    saved = hass_storage[store_key(entry.entry_id)]["data"]
+    assert saved["backfilled_to"] == first_end.isoformat()
+
+    # Next poll resumes from first_end - OVERLAP rather than restarting 18 months back.
+    client.fail_call = None
+    await coordinator._async_update_data()
+    assert client.ranges[2][0] == first_end - timedelta(days=2)
+
+
+async def test_interrupted_multi_chunk_realign_resumes_without_restarting(
+    recorder_mock, hass: HomeAssistant, hass_storage
+) -> None:
+    old_start = NOW - timedelta(days=450)
+    async_add_external_statistics(
+        hass,
+        StatisticMetaData(
+            has_sum=True,
+            mean_type=StatisticMeanType.NONE,
+            name="HS Veitur Example 1",
+            source=DOMAIN,
+            statistic_id=ENERGY,
+            unit_class="energy",
+            unit_of_measurement="kWh",
+        ),
+        [
+            StatisticData(
+                start=old_start.replace(tzinfo=UTC),
+                state=100.0,
+                sum=1.0,
+            )
+        ],
+    )
+    await async_wait_recording_done(hass)
+
+    class RealignClient:
+        def __init__(self) -> None:
+            self.starts: list[datetime] = []
+            self.fail_on: int | None = 2
+
+        async def get_readings(self, start: datetime, end: datetime) -> list[Reading]:
+            self.starts.append(start)
+            if len(self.starts) == self.fail_on:
+                raise ApiError("chunk 2 failed")
+            return []
+
+    client = RealignClient()
+    entry = make_entry(hass, rate=None)
+    coordinator = HsVeiturCoordinator(hass, entry, client)
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    assert client.starts[0] == old_start
+    saved = hass_storage[store_key(entry.entry_id)]["data"]
+    assert saved["realign"] is True
+    assert saved["realign_from"] == (old_start + timedelta(days=365)).isoformat()
+
+    client.fail_on = None
+    await coordinator._async_update_data()
+    # Resumes near chunk 2, NOT back at old_start (450 days ago).
+    assert client.starts[2] == old_start + timedelta(days=363)
+    saved_after = hass_storage[store_key(entry.entry_id)]["data"]
+    assert "realign" not in saved_after and "realign_from" not in saved_after
+
+
+async def test_cached_latest_restored_on_restart(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    entry = make_entry(hass, rate=None)
+    first = HsVeiturCoordinator(hass, entry, FakeClient())
+    await poll(hass, first, readings(range(3)))
+
+    restarted = HsVeiturCoordinator(hass, entry, FakeClient())
+    assert restarted.data is None
+    await restarted.async_load_cached_data()
+    assert restarted.data is not None
+    assert restarted.data[METER].index_value == 1002.0
+
+
+async def test_cost_energy_rate_vat_legacy_gap_and_empty_write_skipped(
+    recorder_mock, hass: HomeAssistant, hass_storage
+) -> None:
+    entry = make_entry(hass, rate=None)
+    # 1) Cost off for hours 2-3 while energy keeps importing
+    await poll(hass, HsVeiturCoordinator(hass, entry, FakeClient()), readings(range(4)))
+
+    hass.config_entries.async_update_entry(
+        entry,
+        options={CONF_GRID_RATE: 5.0, CONF_ENERGY_RATE: 5.0, CONF_INCLUDE_VAT: True},
+    )
+    coordinator = HsVeiturCoordinator(hass, entry, FakeClient())
+    await poll(hass, coordinator, readings(range(2)))  # priced up to stat hour -1 (1001)
+
+    # Turn cost off for hours 2-3 (stat hours 0-1), then turn back on and remove last_hour
+    hass.config_entries.async_update_entry(entry, options=options(None))
+    await poll(hass, coordinator, readings(range(4)))
+    hass.config_entries.async_update_entry(
+        entry,
+        options={CONF_GRID_RATE: 5.0, CONF_ENERGY_RATE: 5.0, CONF_INCLUDE_VAT: True},
+    )
+    stored = hass_storage[store_key(entry.entry_id)]["data"]
+    stored["cost"][METER].pop("last_hour", None)
+    coordinator._state = None
+
+    # Fetch readings starting above last_index (1001) so has_gap is True with last_hour=None.
+    await poll(hass, coordinator, readings(range(4, 6)))
+    cost = per_hour(await hourly(hass, COST))
+    # Every hour 0..3 is priced at 10 * 1.24 = 12.4 ISK/kWh via _gap_stats fallback.
+    assert cost == {-1: 12.4, 0: 12.4, 1: 12.4, 2: 12.4, 3: 12.4}
+
+    # Pre-floor readings must not write cost or corrupt cost["last_index"].
+    stored = hass_storage[store_key(entry.entry_id)]["data"]
+    last_index_before = stored["cost"][METER]["last_index"]
+    stored["cost"][METER]["floor"] = (
+        (DAY + timedelta(hours=10)).replace(tzinfo=UTC).isoformat()
+    )
+    coordinator._state = None
+
+    with patch(
+        "custom_components.hsveitur.coordinator.async_add_external_statistics"
+    ) as add_stats:
+        await poll(hass, coordinator, readings(range(4)))
+        assert add_stats.call_count == 1
+        assert add_stats.call_args.args[1]["statistic_id"] == ENERGY
+    assert (
+        hass_storage[store_key(entry.entry_id)]["data"]["cost"][METER]["last_index"]
+        == last_index_before
+    )
+
+
+async def test_sanitized_non_numeric_meter_id_and_rollover(
+    recorder_mock, hass: HomeAssistant
+) -> None:
+    slug_meter = "AB-12 3"
+    slug_energy = f"{DOMAIN}:energy_ab_12_3"
+    slug_cost = f"{DOMAIN}:cost_ab_12_3"
+
+    def custom_readings(hours: range, base_idx: float) -> list[Reading]:
+        return [
+            Reading(
+                time=DAY + timedelta(hours=h),
+                meter_id=slug_meter,
+                delivery_point_id="1",
+                delivery_point_name="",
+                delta_value=1.0,
+                index_value=base_idx + (h - hours.start + 1),
+                data_source=AUTOMATIC_SOURCE,
+            )
+            for h in hours
+        ]
+
+    entry = make_entry(hass, rate=10.0)
+    coordinator = HsVeiturCoordinator(hass, entry, FakeClient())
+    await poll(hass, coordinator, custom_readings(range(3), 1000.0))
+
+    # Meter replaced/reset to 0 at hour 3, rising to 1.0, 2.0.
+    reset_batch = [
+        Reading(
+            time=DAY + timedelta(hours=3),
+            meter_id=slug_meter,
+            delivery_point_id="1",
+            delivery_point_name="",
+            delta_value=1.0,
+            index_value=1.0,
+            data_source=AUTOMATIC_SOURCE,
+        ),
+        Reading(
+            time=DAY + timedelta(hours=4),
+            meter_id=slug_meter,
+            delivery_point_id="1",
+            delivery_point_name="",
+            delta_value=1.0,
+            index_value=2.0,
+            data_source=AUTOMATIC_SOURCE,
+        ),
+    ]
+    await poll(hass, coordinator, reset_batch)
+
+    energy = await hourly(hass, slug_energy)
+    assert per_hour(energy) == {-1: 1.0, 0: 1.0, 1: 1.0, 2: 1.0}
+    cost = await hourly(hass, slug_cost)
+    assert per_hour(cost) == {-1: 10.0, 0: 10.0, 1: 10.0, 2: 10.0}
+
+    # Pre-floor overlap after rollover must not raise cost["last_index"] back to 1003.0.
+    await poll(hass, coordinator, custom_readings(range(3), 1000.0))
+    assert coordinator._state["cost"][slug_meter]["last_index"] == 2.0
