@@ -17,10 +17,11 @@ the **Energy dashboard**.
 > line. It has had limited human review. Read the code before trusting it with your
 > credentials, and expect rough edges. Issues and pull requests are welcome.
 >
-> **Status: early / experimental (v0.3.1).** The API client and statistics logic are
-> tested, including a live call against the real API. The Home Assistant side (config
-> flow, coordinator, sensor, statistics import) is written but has not yet been
-> verified end to end in a running instance. Unofficial; not affiliated with HS Veitur.
+> **Status: early / experimental (v0.3.1).** The API client, statistics logic, and
+> Home Assistant integration layer (config flow, coordinator, sensor, statistics
+> import) are covered by unit tests and `pytest-homeassistant-custom-component`
+> container tests. Full end-to-end verification in a live Home Assistant instance is
+> still pending. Unofficial; not affiliated with HS Veitur.
 
 ## What it does
 
@@ -111,7 +112,7 @@ coordinator.py --> async_add_external_statistics (Energy dashboard)
 | `statistics.py` | Pure logic: readings -> hourly statistics. No Home Assistant imports. |
 | `coordinator.py` | Polling, backfill chunks, persistent cursor/baselines, statistics import |
 | `sensor.py` | Per-meter latest-reading sensor (added dynamically once data arrives) |
-| `config_flow.py` | Setup + reauth |
+| `config_flow.py` | Setup, reauth, and pricing options |
 
 Design notes:
 
@@ -162,7 +163,7 @@ docker compose run --rm tests        # Python 3.14 + pytest-homeassistant-custom
 ## Roadmap
 
 - [ ] Verify the Home Assistant side end to end in the dev instance
-- [ ] Config flow tests with `pytest-homeassistant-custom-component` (coordinator tests
-      exist in `tests/ha/`)
+- [x] Config flow, lifecycle, sensor, and coordinator tests with
+      `pytest-homeassistant-custom-component` (`tests/ha/`)
 - [ ] Backfill: retry with a smaller chunk on timeout
-- [ ] CI: ruff, pytest, hassfest, HACS validation
+- [ ] CI: hassfest and HACS validation (ruff + pytest already run in release workflow)
