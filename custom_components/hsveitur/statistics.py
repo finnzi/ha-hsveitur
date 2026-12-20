@@ -22,6 +22,8 @@ STATE_VERSION = 2
 
 def stat_hour(time: datetime) -> datetime:
     """Start (tz-aware UTC) of the statistics hour that a reading dated `time` closes."""
+    if time.tzinfo is not None:
+        time = time.astimezone(UTC)
     hour = time.replace(minute=0, second=0, microsecond=0, tzinfo=UTC)
     return hour - READING_HOUR_OFFSET
 
@@ -35,18 +37,26 @@ def fetch_start(
     Never returns `now` or later, so a poll always asks for at least OVERLAP, even
     when the user chose 0 months of history.
     """
+    latest_allowed = now - OVERLAP
     if state.get("cursor"):
-        return datetime.fromisoformat(state["cursor"]) - OVERLAP, False
+        return min(datetime.fromisoformat(state["cursor"]) - OVERLAP, latest_allowed), False
     # No readings yet. An empty answer may be temporary, so re-ask for the whole
-    # history, but at most once per FULL_BACKFILL_RETRY: in between, resume after
-    # the last chunk that came back (or that an interrupted backfill reached).
+    # history, backing off exponentially after repeated empty full backfills: in
+    # between, resume after the last chunk that came back (or that an interrupted
+    # backfill reached).
     tried = state.get("full_backfill_at")
-    if (
-        state.get("backfilled_to")
-        and tried
-        and now - datetime.fromisoformat(tried) < FULL_BACKFILL_RETRY
-    ):
-        return datetime.fromisoformat(state["backfilled_to"]) - OVERLAP, False
+    empty_retries = max(0, int(state.get("empty_full_backfills", 0)))
+    retry_interval = FULL_BACKFILL_RETRY * (2 ** min(empty_retries, 4))
+    if state.get("backfilled_to") and tried:
+        elapsed = now - datetime.fromisoformat(tried)
+        if timedelta(0) <= elapsed < retry_interval:
+            return (
+                min(
+                    datetime.fromisoformat(state["backfilled_to"]) - OVERLAP,
+                    latest_allowed,
+                ),
+                False,
+            )
     return now - max(timedelta(days=30 * months), OVERLAP), True
 
 
@@ -72,13 +82,40 @@ class HourlyStat:
     sum: float  # kWh since the baseline
 
 
+@dataclass(frozen=True)
+class MeterEpoch:
+    """Cumulative offset and baseline active from `from_hour` onwards after a reset."""
+
+    from_hour: datetime  # tz-aware UTC
+    baseline: float
+    offset: float
+
+
 def initial_baseline(first: Reading) -> float:
     """Baseline such that the first reading's own delta is counted."""
     return round(first.index_value - first.delta_value, 4)
 
 
+def _epoch_for_hour(
+    hour: datetime, baseline: float, epochs: list[MeterEpoch]
+) -> tuple[float, float]:
+    """Return (baseline, offset) active at `hour`."""
+    active_baseline = baseline
+    active_offset = 0.0
+    for ep in epochs:
+        if ep.from_hour <= hour:
+            active_baseline = ep.baseline
+            active_offset = ep.offset
+        else:
+            break
+    return active_baseline, active_offset
+
+
 def build_hourly_stats(
-    readings: list[Reading], baseline: float, automatic_only: bool = True
+    readings: list[Reading],
+    baseline: float,
+    automatic_only: bool = True,
+    epochs: list[MeterEpoch] | None = None,
 ) -> list[HourlyStat]:
     """One stat per hour, from the last reading in that hour.
 
@@ -86,21 +123,115 @@ def build_hourly_stats(
     and re-importing overlapping ranges is idempotent.
     """
     by_hour: dict[datetime, Reading] = {}
-    for reading in sorted(readings, key=lambda r: r.time):
+    for reading in sorted(readings, key=lambda r: (r.time, r.index_value)):
         if automatic_only and not reading.is_automatic:
             continue
         by_hour[stat_hour(reading.time)] = reading
-    return [
-        HourlyStat(
-            start=hour,
-            state=r.index_value,
-            sum=round(r.index_value - baseline, 4),
+    sorted_epochs = sorted(epochs or [], key=lambda e: e.from_hour)
+    stats: list[HourlyStat] = []
+    for hour, r in sorted(by_hour.items()):
+        active_baseline, active_offset = _epoch_for_hour(
+            hour, baseline, sorted_epochs
         )
-        for hour, r in sorted(by_hour.items())
-    ]
+        stats.append(
+            HourlyStat(
+                start=hour,
+                state=r.index_value,
+                sum=round(active_offset + (r.index_value - active_baseline), 4),
+            )
+        )
+    return stats
 
 
-def stale_dips(rows: list[HourlyStat]) -> list[HourlyStat]:
+def detect_meter_reset(
+    prev_hour: datetime | None,
+    prev_index: float | None,
+    prev_sum: float | None,
+    readings: list[Reading],
+    baseline: float,
+    epochs: list[MeterEpoch] | None = None,
+) -> list[MeterEpoch]:
+    """Detect sustained meter resets/rollovers in `readings`.
+
+    Returns any newly detected MeterEpoch objects in chronological order.
+    """
+    by_hour: dict[datetime, Reading] = {}
+    for r in sorted(readings, key=lambda r: (r.time, r.index_value)):
+        if r.is_automatic:
+            by_hour[stat_hour(r.time)] = r
+    items = sorted(by_hour.items())
+    if not items:
+        return []
+
+    sorted_epochs = sorted(epochs or [], key=lambda e: e.from_hour)
+    last_epoch_hour = sorted_epochs[-1].from_hour if sorted_epochs else None
+
+    if prev_hour is not None and prev_index is not None and items[0][0] > prev_hour:
+        cur_hour = prev_hour
+        cur_index = prev_index
+        cur_baseline, cur_offset = _epoch_for_hour(prev_hour, baseline, sorted_epochs)
+        cur_sum = (
+            prev_sum
+            if prev_sum is not None
+            else round(cur_offset + (cur_index - cur_baseline), 4)
+        )
+        start_idx = 0
+    else:
+        cur_hour, first_r = items[0]
+        cur_index = first_r.index_value
+        cur_baseline, cur_offset = _epoch_for_hour(cur_hour, baseline, sorted_epochs)
+        cur_sum = round(cur_offset + (cur_index - cur_baseline), 4)
+        start_idx = 1
+
+    new_epochs: list[MeterEpoch] = []
+    for idx in range(start_idx, len(items)):
+        hour, r = items[idx]
+        hour_baseline, hour_offset = _epoch_for_hour(hour, baseline, sorted_epochs)
+        if (last_epoch_hour is not None and hour <= last_epoch_hour) or (
+            hour_baseline,
+            hour_offset,
+        ) != (cur_baseline, cur_offset):
+            cur_baseline, cur_offset = hour_baseline, hour_offset
+            cur_hour = hour
+            cur_index = r.index_value
+            cur_sum = round(cur_offset + (cur_index - cur_baseline), 4)
+            continue
+        if r.index_value < cur_index - 1e-6:
+            later = items[idx + 1 :]
+            confirmed = (
+                bool(later)
+                and later[0][1].index_value < cur_index - 1e-6
+                and later[0][1].index_value >= r.index_value - 1e-6
+            ) or (
+                not later
+                and cur_index > 0
+                and r.index_value < 0.1 * cur_index
+                and r.delta_value >= 0
+            )
+            if not confirmed:
+                continue
+            new_ep = MeterEpoch(
+                from_hour=hour,
+                baseline=initial_baseline(r),
+                offset=cur_sum,
+            )
+            new_epochs.append(new_ep)
+            sorted_epochs.append(new_ep)
+            cur_baseline = new_ep.baseline
+            cur_offset = new_ep.offset
+            cur_hour = hour
+            cur_index = r.index_value
+            cur_sum = round(cur_offset + (cur_index - cur_baseline), 4)
+            continue
+        cur_hour = hour
+        cur_index = r.index_value
+        cur_sum = round(cur_offset + (cur_index - cur_baseline), 4)
+    return new_epochs
+
+
+def stale_dips(
+    rows: list[HourlyStat], fix_trailing: bool = False
+) -> list[HourlyStat]:
     """Corrections for old rows that re-aligning the history left behind.
 
     Moving every reading READING_HOUR_OFFSET earlier leaves an old row in place
@@ -109,14 +240,30 @@ def stale_dips(rows: list[HourlyStat]) -> list[HourlyStat]:
     than the row before it, which shows as a negative hour followed by the same
     amount again. Give those the previous row's values.
 
-    Only a drop that the next row recovers from counts, so a real one (a reset or
-    replaced meter) is left alone. `rows` must be in time order.
+    Drops that later recover (including multi-row dips) are repaired. Trailing drops
+    are repaired only when `fix_trailing=True` (immediately after a realign), so real
+    resets at the tail are otherwise left alone. `rows` must be in time order.
     """
-    return [
-        HourlyStat(row.start, before.state, before.sum)
-        for before, row, after in zip(rows, rows[1:], rows[2:], strict=False)
-        if row.sum < before.sum - 1e-6 and after.sum >= before.sum - 1e-6
-    ]
+    if not rows:
+        return []
+    fixes: list[HourlyStat] = []
+    peak_state = rows[0].state
+    peak_sum = rows[0].sum
+    dipped: list[HourlyStat] = []
+    for row in rows[1:]:
+        if row.sum < peak_sum - 1e-6:
+            dipped.append(row)
+        else:
+            if dipped:
+                fixes.extend(
+                    HourlyStat(d.start, peak_state, peak_sum) for d in dipped
+                )
+                dipped.clear()
+            peak_state = row.state
+            peak_sum = row.sum
+    if fix_trailing and dipped:
+        fixes.extend(HourlyStat(d.start, peak_state, peak_sum) for d in dipped)
+    return fixes
 
 
 @dataclass(frozen=True)
@@ -155,6 +302,8 @@ def with_rate(
     if segments and segments[-1].rate == rate:
         return segments
     if segments and at_index <= segments[-1].from_index:
+        if len(segments) >= 2 and segments[-2].rate == rate:
+            return segments[:-1]
         return [*segments[:-1], RateSegment(segments[-1].from_index, rate)]
     return [*segments, RateSegment(at_index, rate)]
 
@@ -168,6 +317,27 @@ def cost_at(index: float, segments: list[RateSegment]) -> float:
         if kwh > 0:
             total += kwh * seg.rate
     return round(total, 4)
+
+
+def rebase_cost_for_reset(
+    cost_state: dict[str, Any],
+    prev_hour: datetime,
+    prev_index: float,
+    new_baseline: float,
+    rate: float | None,
+) -> dict[str, Any]:
+    """Re-anchor cost state after a meter reset so cumulative ISK keeps rising."""
+    segments = [RateSegment(*seg) for seg in cost_state.get("segments", [])]
+    new_offset = round(
+        cost_state.get("offset", 0.0) + cost_at(prev_index, segments), 4
+    )
+    return {
+        "segments": [[new_baseline, rate]] if rate is not None else [],
+        "last_index": new_baseline,
+        "offset": new_offset,
+        "floor": prev_hour.isoformat(),
+        "last_hour": prev_hour.isoformat(),
+    }
 
 
 def build_cost_stats(
@@ -192,16 +362,24 @@ def shift_cost(rows: list[CostStat]) -> list[CostStat]:
     Energy is realigned by fetching it again, but cost can't be: after a re-add the
     rates it was priced at are gone. Each hour's cost is tied to the same reading as
     its energy, though, so moving every row READING_HOUR_OFFSET earlier lines it up
-    with the realigned energy. The old rows for the newest hours are left over;
-    they get the newest sum (no cost) until new hours are priced over them.
+    with the realigned energy. Any old row whose hour isn't overwritten by a shifted
+    row (at internal gaps as well as at the tail) gets the latest shifted sum before
+    it so no negative cost dip remains.
     """
     if not rows:
         return []
     rows = sorted(rows, key=lambda c: c.start)
-    last = rows[-1].start - READING_HOUR_OFFSET
-    return [CostStat(c.start - READING_HOUR_OFFSET, c.sum) for c in rows] + [
-        CostStat(c.start, rows[-1].sum) for c in rows if c.start > last
-    ]
+    shifted = [CostStat(c.start - READING_HOUR_OFFSET, c.sum) for c in rows]
+    shifted_starts = {c.start for c in shifted}
+    flattened: list[CostStat] = []
+    idx = 0
+    for old in rows:
+        if old.start in shifted_starts:
+            continue
+        while idx + 1 < len(shifted) and shifted[idx + 1].start < old.start:
+            idx += 1
+        flattened.append(CostStat(old.start, shifted[idx].sum))
+    return sorted(shifted + flattened, key=lambda c: c.start)
 
 
 def has_gap(

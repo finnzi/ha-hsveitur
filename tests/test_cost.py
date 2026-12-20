@@ -11,6 +11,7 @@ from hsveitur.statistics import (
     cost_from_rows,
     effective_rate,
     has_gap,
+    rebase_cost_for_reset,
     resumed_cost,
     shift_cost,
     stats_from_rows,
@@ -27,6 +28,7 @@ def test_effective_rate_includes_vat_and_sums_parts():
 def test_effective_rate_one_part_or_none():
     assert effective_rate(None, 7.92, False) == 7.92
     assert effective_rate(9.25, None, False) == 9.25
+    assert effective_rate(0.0, None, False) == 0.0
     assert effective_rate(None, None, True) is None
 
 
@@ -50,6 +52,8 @@ def test_with_rate_unchanged_and_superseded():
     # changed twice before any new data: last segment is replaced, not stacked
     segs = with_rate(with_rate(segs, 25.0, 110.0), 30.0, 110.0)
     assert segs == [RateSegment(100.0, 20.0), RateSegment(110.0, 30.0)]
+    # reverting back to previous rate at the same anchor collapses the segment
+    assert with_rate(segs, 20.0, 110.0) == [RateSegment(100.0, 20.0)]
 
 
 def test_cost_stats_idempotent_on_overlap():
@@ -131,6 +135,37 @@ def test_shift_cost_moves_rows_two_hours_earlier_and_flattens_the_rest():
         CostStat(at(3), 40.0),
     ]
     assert shift_cost([]) == []
+
+
+def test_shift_cost_flattens_internal_gaps():
+    def at(h: int) -> datetime:
+        return datetime(2026, 11, 20, h, tzinfo=UTC)
+
+    # Gap at hours 13-14: shifting by -2h leaves old rows at 11, 12, 15, 16.
+    old = [
+        CostStat(at(10), 100.0),
+        CostStat(at(11), 110.0),
+        CostStat(at(12), 120.0),
+        CostStat(at(15), 150.0),
+        CostStat(at(16), 160.0),
+    ]
+    shifted = shift_cost(old)
+    sums = [c.sum for c in shifted]
+    assert sums == sorted(sums)  # monotonically non-decreasing: zero dips!
+    assert CostStat(at(11), 120.0) in shifted
+    assert CostStat(at(12), 120.0) in shifted
+    assert CostStat(at(15), 160.0) in shifted
+    assert CostStat(at(16), 160.0) in shifted
+
+
+def test_rebase_cost_for_reset_preserves_accumulated_cost():
+    prev_hour = datetime(2026, 11, 20, 11, tzinfo=UTC)
+    old_cost = {"segments": [[100.0, 10.0]], "offset": 50.0}
+    rebased = rebase_cost_for_reset(old_cost, prev_hour, 120.0, 0.0, 20.0)
+    assert rebased["offset"] == 250.0  # 50 + (120 - 100) * 10
+    assert rebased["floor"] == prev_hour.isoformat()
+    assert rebased["segments"] == [[0.0, 20.0]]
+    assert cost_at(2.0, [RateSegment(*s) for s in rebased["segments"]]) + rebased["offset"] == 290.0
 
 
 def test_cost_from_recorder_rows_and_resume_with_cost_off():

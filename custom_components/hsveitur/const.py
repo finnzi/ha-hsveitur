@@ -27,6 +27,10 @@ FULL_BACKFILL_RETRY = timedelta(days=1)
 MAX_CHUNK = timedelta(days=365)
 # Delay between sequential backfill calls, to be polite to HS Veitur.
 CHUNK_DELAY_SECONDS = 5
+# Safety guard against infinite pagination loops.
+MAX_PAGES = 100
+# Initial retry delay after a transient startup/poll failure.
+RETRY_BACKOFF_INITIAL = timedelta(minutes=5)
 
 API_URL = "https://www.hsveitur.is/umbraco/api/Expectus/UsageData"
 # Every successful call takes 40-200 s, so be generous.

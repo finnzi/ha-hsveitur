@@ -24,6 +24,8 @@ async def async_setup_entry(
     @callback
     def _add_new_meters() -> None:
         new = [m for m in (coordinator.data or {}) if m not in known]
+        if not new:
+            return
         known.update(new)
         async_add_entities(MeterIndexSensor(coordinator, m) for m in new)
 
@@ -35,7 +37,7 @@ async def async_setup_entry(
 
 class MeterIndexSensor(CoordinatorEntity[HsVeiturCoordinator], SensorEntity):
     _attr_has_entity_name = True
-    _attr_name = "Energy"
+    _attr_translation_key = "energy"
     _attr_device_class = SensorDeviceClass.ENERGY
     # No state class on purpose: the index only moves when a day of readings
     # arrives, so HA's own statistic for it would put each day's kWh in one hour.
