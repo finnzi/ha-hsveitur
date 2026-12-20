@@ -17,7 +17,7 @@ the **Energy dashboard**.
 > line. It has had limited human review. Read the code before trusting it with your
 > credentials, and expect rough edges. Issues and pull requests are welcome.
 >
-> **Status: early / experimental (v0.3.1).** The API client, statistics logic, and
+> **Status: early / experimental (v0.4.0).** The API client, statistics logic, and
 > Home Assistant integration layer (config flow, coordinator, sensor, statistics
 > import) are covered by unit tests and `pytest-homeassistant-custom-component`
 > container tests. Full end-to-end verification in a live Home Assistant instance is
